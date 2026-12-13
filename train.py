@@ -24,7 +24,6 @@ from extract_features import (
     segment_iou,
     smooth_probabilities,
 )
-from engine.metrics import competition_f1
 
 THRESHOLDS = [round(0.30 + 0.05 * index, 2) for index in range(11)]
 MERGE_GAPS = [0, 1, 2]
@@ -102,10 +101,9 @@ def probabilities_to_segments(probabilities, threshold, merge_gap, min_len, dura
 
 
 def evaluate_oof(inference, threshold, merge_gap, min_len):
+    all_labels = []
+    all_predictions = []
     all_ious = []
-    found = 0.0
-    actual_length = 0.0
-    predicted_length = 0.0
     for video_id, result in inference.items():
         labels = result["labels"]
         segments = probabilities_to_segments(
@@ -116,13 +114,12 @@ def evaluate_oof(inference, threshold, merge_gap, min_len):
             result["duration"],
         )
         predictions = mask_from_segments(segments, len(labels))
-        from engine.metrics import overlap
-        found += overlap(result["truth"], segments)
-        actual_length += overlap(result["truth"], result["truth"])
-        predicted_length += overlap(segments, segments)
+        all_labels.append(labels)
+        all_predictions.append(predictions)
         all_ious.append(segment_iou(segments, result["truth"]))
-    total = actual_length + predicted_length
-    f1 = 1.0 if total <= 0.0 else 2.0 * found / total
+    labels = np.concatenate(all_labels)
+    predictions = np.concatenate(all_predictions)
+    f1 = f1_score(labels, predictions, zero_division=0)
     positive_ious = [
         value for value, video in zip(all_ious, inference.values())
         if video["truth"]
@@ -140,15 +137,14 @@ def evaluate_oof(inference, threshold, merge_gap, min_len):
     }
 
 
-def make_model(num_leaves=12):
+def make_model():
     return lgb.LGBMClassifier(
         objective="binary",
         n_estimators=200,
         learning_rate=0.04,
-        num_leaves=num_leaves,
+        num_leaves=31,
         max_depth=-1,
         min_child_samples=100,
-        colsample_bytree=0.7,
         class_weight="balanced",
         reg_lambda=1.0,
         random_state=42,
@@ -236,7 +232,7 @@ def train(args):
 
         X_train = build_feature_matrix(frame.iloc[train_rows], pca=pca)
         X_valid = build_feature_matrix(frame.iloc[valid_rows], pca=pca)
-        model = make_model(num_leaves=args.num_leaves)
+        model = make_model()
         model.fit(X_train, y[train_rows])
 
         for position, video_id in enumerate(valid_ids):
@@ -299,7 +295,7 @@ def train(args):
         final_pca.fit(all_embeddings)
     else:
         final_pca = None
-    final_model = make_model(num_leaves=args.num_leaves)
+    final_model = make_model()
     final_model.fit(build_feature_matrix(frame, pca=final_pca), y)
 
     backbone = build_visual_backbone(pretrained=True)
@@ -322,10 +318,6 @@ def train(args):
         "min_len": best["min_len"],
         "smoothing_window": 3,
         "feature_version": 2,
-        "num_leaves": int(args.num_leaves),
-        "colsample_bytree": 0.7,
-        "low_thresh": 0.35,
-        "switch_cost": 0.5,
         "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "cv_summary": {
             "folds": fold_rows,
@@ -352,7 +344,6 @@ def train(args):
         best["merge_gap"],
         best["min_len"],
     ))
-    print("LightGBM num_leaves: %d | colsample_bytree: 0.7" % args.num_leaves)
     print("Top configurations:")
     for row in sweep[:15]:
         print(
@@ -383,7 +374,6 @@ def parse_args(argv=None):
     parser.add_argument("--delete-videos", action="store_true")
     parser.add_argument("--force-features", action="store_true")
     parser.add_argument("--min-videos", type=int, default=20)
-    parser.add_argument("--num-leaves", type=int, choices=[8, 12], default=12)
     return parser.parse_args(argv)
 
 

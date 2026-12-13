@@ -18,7 +18,15 @@ def open_source(source, timeout=30, retries=3):
             if isinstance(source, str) and (
                 source.startswith("http://") or source.startswith("https://")
             ):
-                return av.open(source, mode="r", timeout=timeout)
+                response = requests.get(
+                    source,
+                    stream=True,
+                    timeout=(10, timeout),
+                    headers={"User-Agent": "redhanded-haggle/1.0"},
+                )
+                response.raise_for_status()
+                data = response.content
+                return av.open(io.BytesIO(data), mode="r")
             return av.open(source, mode="r")
         except Exception as exc:
             last_error = exc
