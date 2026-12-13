@@ -1,0 +1,442 @@
+"""Feature extraction for the Caught Slacking challenge.
+
+The module downloads a balanced sample of training videos, samples one frame
+per second with OpenCV, and writes per-second visual/temporal features to a
+pickle cache.  The same feature function is reused by predict.py so training
+and inference see identical inputs.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlparse
+
+import cv2
+import numpy as np
+import pandas as pd
+import requests
+
+
+FEATURE_COLS = [
+    "brightness_mean",
+    "brightness_std",
+    "motion",
+    "motion_roll3_mean",
+    "motion_roll3_std",
+    "motion_roll7_mean",
+    "motion_roll7_std",
+    "edge_density",
+    "saturation_mean",
+    "saturation_std",
+    "rel_pos",
+    "duration",
+]
+
+FRAME_WIDTH = 160
+FRAME_HEIGHT = 90
+SMOOTH_WINDOW = 3
+
+
+def video_extension(url):
+    """Return a safe local extension for a video URL."""
+    path = urlparse(url).path
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".mp4", ".webm", ".mkv", ".mov", ".avi"):
+        ext = ".mp4"
+    return ext
+
+
+def video_path_for(record, videos_dir):
+    """Local cache path for a metadata record."""
+    return os.path.join(videos_dir, str(record["id"]) + video_extension(record["video_url"]))
+
+
+def download_video(url, dest, timeout=120):
+    """Download a video unless a non-empty local copy already exists."""
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        return dest
+
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    tmp = dest + ".part"
+    headers = {"User-Agent": "redhanded-haggle/1.0"}
+    with requests.get(url, stream=True, timeout=timeout, headers=headers) as response:
+        response.raise_for_status()
+        with open(tmp, "wb") as handle:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    handle.write(chunk)
+    os.replace(tmp, dest)
+    return dest
+
+
+def _read_frame_at(cap, second, duration, fps):
+    """Seek to the middle of a one-second bucket and read a frame."""
+    t = min(second + 0.5, max(duration - 0.05, 0.0))
+    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+    ok, frame = cap.read()
+    if (not ok or frame is None) and fps > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+        ok, frame = cap.read()
+    if not ok:
+        return None
+    return frame
+
+
+def extract_video_features(video_path, duration=None):
+    """Extract one row per second for a video.
+
+    Args:
+        video_path: Local path to an mp4/webm file.
+        duration: Optional metadata duration.  When supplied it defines the
+            number of seconds and the relative position feature, matching the
+            labels in train.json.
+
+    Returns:
+        (DataFrame, duration_seconds).  The DataFrame contains ``second`` and
+        all columns in FEATURE_COLS.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open video: %s" % video_path)
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    actual_duration = 0.0
+    if fps and fps > 0 and frame_count and frame_count > 0:
+        actual_duration = float(frame_count) / float(fps)
+
+    if duration is None or float(duration) <= 0:
+        duration = actual_duration
+    if duration is None or float(duration) <= 0:
+        cap.release()
+        raise RuntimeError("Unknown duration for video: %s" % video_path)
+
+    duration = float(duration)
+    n_seconds = int(math.ceil(duration - 1e-9))
+    n_seconds = max(1, n_seconds)
+
+    rows = []
+    previous_gray = None
+    previous_saturation = 0.0
+    previous_brightness = 0.0
+    previous_edges = 0.0
+
+    for second in range(n_seconds):
+        frame = _read_frame_at(cap, second, duration, fps)
+
+        if frame is not None:
+            frame = cv2.resize(
+                frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA
+            )
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            saturation = hsv[:, :, 1]
+            edges = cv2.Canny(gray, 100, 200)
+            brightness_mean = float(gray.mean()) / 255.0
+            brightness_std = float(gray.std()) / 255.0
+            saturation_mean = float(saturation.mean()) / 255.0
+            saturation_std = float(saturation.std()) / 255.0
+            edge_density = float((edges > 0).mean())
+        else:
+            # Reuse the last good frame when a seek fails near the end.
+            if previous_gray is not None:
+                gray = previous_gray.copy()
+            else:
+                gray = np.zeros((FRAME_HEIGHT, FRAME_WIDTH), dtype=np.uint8)
+            brightness_mean = previous_brightness
+            brightness_std = 0.0
+            saturation_mean = previous_saturation
+            saturation_std = 0.0
+            edge_density = previous_edges
+
+        if previous_gray is None:
+            motion = 0.0
+        else:
+            motion = float(np.mean(cv2.absdiff(gray, previous_gray))) / 255.0
+
+        rows.append(
+            {
+                "second": second,
+                "brightness_mean": brightness_mean,
+                "brightness_std": brightness_std,
+                "motion": motion,
+                "edge_density": edge_density,
+                "saturation_mean": saturation_mean,
+                "saturation_std": saturation_std,
+            }
+        )
+
+        previous_gray = gray
+        previous_brightness = brightness_mean
+        previous_saturation = saturation_mean
+        previous_edges = edge_density
+
+    cap.release()
+    frame_df = pd.DataFrame(rows)
+    motion = frame_df["motion"]
+
+    frame_df["motion_roll3_mean"] = motion.rolling(3, min_periods=1).mean()
+    frame_df["motion_roll3_std"] = (
+        motion.rolling(3, min_periods=1).std(ddof=0).fillna(0.0)
+    )
+    frame_df["motion_roll7_mean"] = motion.rolling(7, min_periods=1).mean()
+    frame_df["motion_roll7_std"] = (
+        motion.rolling(7, min_periods=1).std(ddof=0).fillna(0.0)
+    )
+    frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
+    frame_df["duration"] = duration
+    frame_df = frame_df[["second"] + FEATURE_COLS]
+    return frame_df, duration
+
+
+def label_second(segments, second, duration):
+    """1 when the [second, second+1) bucket overlaps a clamped segment."""
+    start_of_second = float(second)
+    end_of_second = float(second) + 1.0
+    for segment in segments:
+        start = max(0.0, float(segment[0]))
+        end = min(float(duration), float(segment[1]))
+        if end <= start:
+            continue
+        if start_of_second < end and end_of_second > start:
+            return 1
+    return 0
+
+
+def smooth_probabilities(probabilities, window=SMOOTH_WINDOW):
+    """Centered rolling mean over a short window."""
+    series = pd.Series(np.asarray(probabilities, dtype=float))
+    return series.rolling(window, center=True, min_periods=1).mean().to_numpy()
+
+
+def filter_short_runs(mask, min_len):
+    """Remove runs of True shorter than min_len seconds."""
+    result = np.asarray(mask, dtype=bool).copy()
+    n = result.shape[0]
+    i = 0
+    while i < n:
+        if not result[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and result[j]:
+            j += 1
+        if (j - i) < min_len:
+            result[i:j] = False
+        i = j
+    return result
+
+
+def mask_to_segments(mask, duration):
+    """Convert a per-second boolean mask to clamped [start, end] pairs."""
+    mask = np.asarray(mask, dtype=bool)
+    segments = []
+    i = 0
+    n = mask.shape[0]
+    while i < n:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and mask[j]:
+            j += 1
+        start = max(0.0, float(i))
+        end = min(float(duration), float(j))
+        if end > start:
+            segments.append([round(start, 3), round(end, 3)])
+        i = j
+    return segments
+
+
+def probabilities_to_segments(probabilities, threshold, min_len, duration):
+    """Smooth, threshold, remove short runs, and merge to segments."""
+    smoothed = smooth_probabilities(probabilities)
+    mask = smoothed >= float(threshold)
+    mask = filter_short_runs(mask, int(min_len))
+    return mask_to_segments(mask, duration)
+
+
+def segment_iou(predicted, truth):
+    """Temporal IoU for two lists of [start, end] pairs."""
+    if not predicted and not truth:
+        return 1.0
+    if not predicted or not truth:
+        return 0.0
+
+    def total_length(segments):
+        return sum(max(0.0, float(end) - float(start)) for start, end in segments)
+
+    intersection = 0.0
+    for p_start, p_end in predicted:
+        for t_start, t_end in truth:
+            overlap = min(float(p_end), float(t_end)) - max(
+                float(p_start), float(t_start)
+            )
+            if overlap > 0:
+                intersection += overlap
+    union = total_length(predicted) + total_length(truth) - intersection
+    if union <= 0:
+        return 1.0
+    return intersection / union
+
+
+def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
+    """Deterministically select balanced positive/negative records."""
+    if max_duration is not None:
+        records = [
+            r for r in records if float(r.get("duration", 0.0)) <= float(max_duration)
+        ]
+    positives = [r for r in records if r.get("segments")]
+    negatives = [r for r in records if not r.get("segments")]
+    rng = random.Random(seed)
+    rng.shuffle(positives)
+    rng.shuffle(negatives)
+    selected = positives[:n_pos] + negatives[:n_neg]
+    rng.shuffle(selected)
+    return selected
+
+
+def _process_record(record, videos_dir, delete_video):
+    """Download and extract one record; return metadata rows or an error."""
+    local_path = video_path_for(record, videos_dir)
+    try:
+        download_video(record["video_url"], local_path)
+        frame_df, duration = extract_video_features(
+            local_path, duration=record.get("duration")
+        )
+    except Exception as exc:
+        return None, "%s: %s" % (record.get("id", "?"), exc)
+
+    frame_df.insert(0, "video_id", str(record["id"]))
+    frame_df.insert(1, "person", str(record.get("person", "")))
+    frame_df["label"] = [
+        label_second(record.get("segments", []), int(second), duration)
+        for second in frame_df["second"]
+    ]
+
+    if delete_video:
+        try:
+            os.remove(local_path)
+        except OSError:
+            pass
+    return frame_df, None
+
+
+def build_features_cache(
+    metadata_path="train.json",
+    videos_dir="videos",
+    cache_path="features_cache.pkl",
+    limit=250,
+    seed=42,
+    workers=4,
+    delete_videos=False,
+    force=False,
+    max_duration=None,
+):
+    """Build or resume the per-second feature cache."""
+    with open(metadata_path, "r") as handle:
+        records = json.load(handle)
+
+    n_pos = limit // 2 + (limit % 2)
+    n_neg = limit // 2
+    selected = select_balanced_records(
+        records, n_pos, n_neg, seed=seed, max_duration=max_duration
+    )
+    print(
+        "Selected %d videos (%d positive, %d negative)"
+        % (len(selected), n_pos, n_neg)
+    )
+
+    if force and os.path.exists(cache_path):
+        os.remove(cache_path)
+
+    if os.path.exists(cache_path):
+        cached = pd.read_pickle(cache_path)
+        if "video_id" not in cached.columns:
+            cached = pd.DataFrame()
+    else:
+        cached = pd.DataFrame()
+
+    processed = set()
+    if not cached.empty:
+        processed = set(str(v) for v in cached["video_id"].unique())
+        print("Resuming from %s (%d videos cached)" % (cache_path, len(processed)))
+
+    pending = [r for r in selected if str(r["id"]) not in processed]
+    print("%d videos still need features" % len(pending))
+
+    frames = [] if cached.empty else [cached]
+    errors = []
+    completed = 0
+    start_time = time.time()
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+        futures = {
+            executor.submit(_process_record, record, videos_dir, delete_videos): record
+            for record in pending
+        }
+        for future in as_completed(futures):
+            frame_df, error = future.result()
+            completed += 1
+            if error:
+                errors.append(error)
+                print("FAILED %s" % error)
+            elif frame_df is not None and not frame_df.empty:
+                frames.append(frame_df)
+
+            if completed % 10 == 0 or completed == len(pending):
+                merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+                merged.to_pickle(cache_path)
+                elapsed = time.time() - start_time
+                print(
+                    "Processed %d/%d (%.1fs, %d rows)"
+                    % (completed, len(pending), elapsed, len(merged))
+                )
+
+    merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    merged.to_pickle(cache_path)
+    print("Saved %d rows for %d videos to %s" % (len(merged), len(processed) + len(pending) - len(errors), cache_path))
+    if errors:
+        print("%d videos failed" % len(errors))
+    return merged
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Extract Caught Slacking features")
+    parser.add_argument("--metadata", default="train.json")
+    parser.add_argument("--videos-dir", default="videos")
+    parser.add_argument("--cache", default="features_cache.pkl")
+    parser.add_argument("--limit", type=int, default=250)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--delete-videos", action="store_true")
+    parser.add_argument("--max-duration", type=float, default=None)
+    parser.add_argument("--force", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    build_features_cache(
+        metadata_path=args.metadata,
+        videos_dir=args.videos_dir,
+        cache_path=args.cache,
+        limit=args.limit,
+        seed=args.seed,
+        workers=args.workers,
+        delete_videos=args.delete_videos,
+        force=args.force,
+        max_duration=args.max_duration,
+    )
+
+
+if __name__ == "__main__":
+    main()

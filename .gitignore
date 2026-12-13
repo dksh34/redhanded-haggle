@@ -7,3 +7,11 @@ cache/
 *.parquet
 *.pkl
 __pycache__/
+
+# Keep the source, the trained model, and the write-up tracked.
+!predict.py
+!train.py
+!extract_features.py
+!requirements.txt
+!NOTES.md
+!model.joblib
