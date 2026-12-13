@@ -1,74 +1,56 @@
-"""Train a per-second Caught Slacking classifier.
-
-The model is a LightGBM binary classifier trained on visual/temporal features
-from extract_features.py.  Validation is grouped by person so the measured
-performance matches the unseen-people test split.
-"""
+"""Train RedHandedNet on 1 FPS frames from the Caught Slacking videos."""
 
 import argparse
+import copy
 import datetime
 import json
+import math
 import os
+import random
 import time
 
-import joblib
 import numpy as np
 import pandas as pd
-from lightgbm import LGBMClassifier
-from sklearn.metrics import f1_score
+import torch
+import torch.nn as nn
+from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupShuffleSplit
+from torch.utils.data import DataLoader
 
-from extract_features import (
-    FEATURE_COLS,
-    FEATURE_VERSION,
-    SMOOTH_WINDOW,
-    filter_short_runs,
+from data import (
+    BucketBatchSampler,
+    FrameSequenceDataset,
+    build_frame_cache,
+    collate_sequences,
+    load_frame_cache,
     mask_to_segments,
     segment_iou,
     smooth_probabilities,
 )
+from model import (
+    BACKBONE,
+    EMBED_DIM,
+    GRU_HIDDEN,
+    HF_BACKBONE,
+    IMG_SIZE,
+    OUT_INDICES,
+    SMOOTH_WINDOW,
+    RedHandedNet,
+    parameter_counts,
+)
 
-DEFAULT_THRESHOLDS = [round(0.30 + 0.05 * i, 2) for i in range(11)]
-DEFAULT_MIN_LENS = [1, 2, 3, 4, 5, 6]
+THRESHOLDS = [round(0.30 + 0.05 * index, 2) for index in range(11)]
+MERGE_GAPS = [1, 2, 3, 4]
+MIN_LENS = [1, 2, 3]
 
 
-def load_training_frame(cache_path):
-    """Load and lightly clean the cached per-second features."""
-    if not os.path.exists(cache_path):
-        raise FileNotFoundError(
-            "Feature cache not found: %s. Run extract_features.py first." % cache_path
-        )
-    frame = pd.read_pickle(cache_path)
-    if frame.empty:
-        raise ValueError("Feature cache is empty")
-
-    required = ["video_id", "person", "second", "label"] + FEATURE_COLS
-    missing = [name for name in required if name not in frame.columns]
-    if missing:
-        raise ValueError("Missing columns in feature cache: %s" % ", ".join(missing))
-
-    frame = frame.copy()
-    frame = frame.sort_values(["video_id", "second"]).reset_index(drop=True)
-    feature_values = frame[FEATURE_COLS].to_numpy(dtype=float)
-    finite_rows = np.isfinite(feature_values).all(axis=1)
-    if not finite_rows.all():
-        print("Dropping %d rows with non-finite features" % int((~finite_rows).sum()))
-        frame = frame.loc[finite_rows].reset_index(drop=True)
-
-    for video_id, group in frame.groupby("video_id", sort=False):
-        seconds = group["second"].to_numpy(dtype=int)
-        if len(seconds) == 0 or not np.array_equal(seconds, np.arange(len(seconds))):
-            raise ValueError(
-                "Video %s has non-contiguous seconds; rebuild the feature cache"
-                % video_id
-            )
-    return frame
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def load_ground_truth(metadata_path):
-    """Map video id to clamped ground-truth segments for exact temporal IoU."""
-    if not os.path.exists(metadata_path):
-        return {}
     with open(metadata_path, "r") as handle:
         records = json.load(handle)
     truth = {}
@@ -84,371 +66,672 @@ def load_ground_truth(metadata_path):
     return truth
 
 
-def split_by_person(frame, test_size=0.2, seed=42):
-    """Group split by person, returning positional row indices."""
+def split_items(items, test_size=0.2, seed=42):
+    table = pd.DataFrame(
+        [
+            {
+                "video_id": item["video_id"],
+                "person": item["person"],
+                "duration": item["duration"],
+                "positive": item["positive"],
+                "seconds": item["frames"].shape[0],
+            }
+            for item in items
+        ]
+    )
     splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
     train_idx, val_idx = next(
-        splitter.split(frame, groups=frame["person"].astype(str))
+        splitter.split(table, groups=table["person"].astype(str))
     )
-    return train_idx, val_idx
-
-
-def make_model(
-    seed=42,
-    n_estimators=200,
-    learning_rate=0.04,
-    num_leaves=4,
-    min_child_samples=100,
-):
-    """Shallow, regularized LightGBM classifier with balanced class weights."""
-    return LGBMClassifier(
-        objective="binary",
-        n_estimators=n_estimators,
-        learning_rate=learning_rate,
-        num_leaves=num_leaves,
-        max_depth=-1,
-        min_child_samples=min_child_samples,
-        subsample=0.8,
-        subsample_freq=1,
-        colsample_bytree=0.8,
-        reg_lambda=1.0,
-        class_weight="balanced",
-        random_state=seed,
-        n_jobs=-1,
-        verbosity=-1,
-    )
-
-
-def evaluate_thresholds(
-    frame,
-    val_idx,
-    model,
-    thresholds,
-    min_lens,
-    ground_truth=None,
-    smoothing_window=SMOOTH_WINDOW,
-):
-    """Evaluate frame F1 and temporal IoU for a grid of post-processing rules.
-
-    F1 treats every second as a sample.  temporal_iou_positive averages IoU over
-    validation videos that actually contain a slacking event; videos with no
-    ground truth are scored with the usual empty/empty = 1 convention in the
-    overall IoU column.
-    """
-    val_frame = frame.iloc[val_idx].copy()
-    feature_matrix = val_frame[FEATURE_COLS].to_numpy(dtype=float)
-    probabilities = model.predict_proba(feature_matrix)[:, 1]
-    val_frame["probability"] = probabilities
-
-    videos = []
-    for video_id, group in val_frame.groupby("video_id", sort=False):
-        group = group.sort_values("second")
-        smoothed = smooth_probabilities(
-            group["probability"].to_numpy(), window=smoothing_window
+    train_items = [items[index] for index in train_idx]
+    val_items = [items[index] for index in val_idx]
+    train_positive = sum(item["positive"] for item in train_items)
+    val_positive = sum(item["positive"] for item in val_items)
+    if train_positive == 0 or val_positive == 0:
+        raise ValueError("Person split must contain positives in train and validation")
+    print(
+        "Split: train=%d videos/%d people/%d positive, val=%d videos/%d people/%d positive"
+        % (
+            len(train_items),
+            table.iloc[train_idx]["person"].nunique(),
+            train_positive,
+            len(val_items),
+            table.iloc[val_idx]["person"].nunique(),
+            val_positive,
         )
-        videos.append(
+    )
+    return train_items, val_items
+
+
+def run_inference(model, items, batch_size=8, threads=8):
+    """Return logits/probabilities/labels/durations keyed by video id."""
+    dataset = FrameSequenceDataset(items)
+    lengths = [item["frames"].shape[0] for item in items]
+    sampler = BucketBatchSampler(lengths, batch_size=batch_size, shuffle=False)
+    loader = DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        collate_fn=collate_sequences,
+        num_workers=0,
+    )
+    model.eval()
+    results = {}
+    with torch.no_grad():
+        for frames, labels, mask, durations, video_ids in loader:
+            logits = model(frames, mask, durations)
+            probabilities = torch.sigmoid(logits)
+            lengths_tensor = mask.sum(dim=1).long()
+            for index, video_id in enumerate(video_ids):
+                steps = int(lengths_tensor[index].item())
+                results[video_id] = {
+                    "logits": logits[index, :steps].cpu().numpy().astype(np.float64),
+                    "probabilities": probabilities[index, :steps]
+                    .cpu()
+                    .numpy()
+                    .astype(np.float64),
+                    "labels": labels[index, :steps].cpu().numpy().astype(np.int64),
+                    "duration": float(durations[index].item()),
+                }
+    return results
+
+
+def binary_metrics(labels, predictions):
+    labels = np.asarray(labels, dtype=np.int64)
+    predictions = np.asarray(predictions, dtype=np.int64)
+    tp = int(((labels == 1) & (predictions == 1)).sum())
+    fp = int(((labels == 0) & (predictions == 1)).sum())
+    fn = int(((labels == 1) & (predictions == 0)).sum())
+    tn = int(((labels == 0) & (predictions == 0)).sum())
+    precision = tp / float(tp + fp) if (tp + fp) > 0 else 0.0
+    recall = tp / float(tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (
+        2.0 * precision * recall / (precision + recall)
+        if (precision + recall) > 0
+        else 0.0
+    )
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
+
+
+def segments_to_mask(segments, steps):
+    mask = np.zeros(steps, dtype=np.int64)
+    for start, end in segments:
+        first = max(0, int(math.floor(start)))
+        last = min(steps, int(math.ceil(end)))
+        if last > first:
+            mask[first:last] = 1
+    return mask
+
+
+def evaluate_config(
+    inference,
+    ground_truth,
+    threshold,
+    merge_gap,
+    min_len,
+    smooth_window=SMOOTH_WINDOW,
+):
+    all_labels = []
+    all_predictions = []
+    all_probabilities = []
+    iou_positive = []
+    iou_all = []
+    negative_videos = 0
+    negative_false_videos = 0
+    negative_false_seconds = 0
+    negative_total_seconds = 0
+    positive_videos = 0
+    positive_detected = 0
+
+    for video_id, result in inference.items():
+        duration = result["duration"]
+        labels = result["labels"]
+        smoothed = smooth_probabilities(
+            result["probabilities"], window=smooth_window
+        )
+        segments = mask_to_segments(
+            smoothed >= threshold,
+            duration,
+            merge_gap=merge_gap,
+            min_len=min_len,
+        )
+        predictions = segments_to_mask(segments, labels.shape[0])
+        truth = ground_truth.get(video_id, [])
+        iou = segment_iou(segments, truth)
+
+        all_labels.append(labels)
+        all_predictions.append(predictions)
+        all_probabilities.append(smoothed)
+        iou_all.append(iou)
+        if truth:
+            positive_videos += 1
+            iou_positive.append(iou)
+            if iou > 0:
+                positive_detected += 1
+        else:
+            negative_videos += 1
+            negative_total_seconds += labels.shape[0]
+            negative_false_seconds += int(predictions.sum())
+            if segments:
+                negative_false_videos += 1
+
+    labels_flat = np.concatenate(all_labels)
+    probabilities_flat = np.concatenate(all_probabilities)
+    try:
+        auc = float(roc_auc_score(labels_flat, probabilities_flat))
+    except ValueError:
+        auc = 0.5
+    metrics = binary_metrics(
+        labels_flat, np.concatenate(all_predictions)
+    )
+    metrics["auc"] = auc
+    metrics.update(
+        {
+            "threshold": float(threshold),
+            "merge_gap": int(merge_gap),
+            "min_len": int(min_len),
+            "temporal_iou": float(np.mean(iou_positive))
+            if iou_positive
+            else 0.0,
+            "temporal_iou_all": float(np.mean(iou_all)) if iou_all else 0.0,
+            "positive_videos": int(positive_videos),
+            "positive_video_recall": float(positive_detected)
+            / float(positive_videos)
+            if positive_videos
+            else 0.0,
+            "negative_videos": int(negative_videos),
+            "negative_video_fp_rate": float(negative_false_videos)
+            / float(negative_videos)
+            if negative_videos
+            else 0.0,
+            "negative_second_fp_rate": float(negative_false_seconds)
+            / float(negative_total_seconds)
+            if negative_total_seconds
+            else 0.0,
+        }
+    )
+    metrics["score"] = metrics["f1"] + metrics["temporal_iou"]
+    return metrics
+
+
+def sweep_postprocessing(inference, ground_truth):
+    rows = []
+    for threshold in THRESHOLDS:
+        for merge_gap in MERGE_GAPS:
+            for min_len in MIN_LENS:
+                rows.append(
+                    evaluate_config(
+                        inference,
+                        ground_truth,
+                        threshold,
+                        merge_gap,
+                        min_len,
+                    )
+                )
+    frame = pd.DataFrame(rows)
+    frame = frame.sort_values(
+        ["score", "f1", "temporal_iou"], ascending=False
+    ).reset_index(drop=True)
+    return frame
+
+
+def segment_diagnostics(inference, ground_truth, config):
+    """Compute segment-length recall and concrete failure examples."""
+    buckets = {
+        "short_0_2s": {"total": 0, "hit_any": 0, "hit_iou_03": 0, "ious": []},
+        "medium_2_5s": {"total": 0, "hit_any": 0, "hit_iou_03": 0, "ious": []},
+        "long_gt_5s": {"total": 0, "hit_any": 0, "hit_iou_03": 0, "ious": []},
+    }
+    examples = {"short_missed": [], "long_low_iou": [], "focused_fp": []}
+    per_video = []
+
+    for video_id, result in inference.items():
+        duration = result["duration"]
+        smoothed = smooth_probabilities(result["probabilities"])
+        predicted = mask_to_segments(
+            smoothed >= config["threshold"],
+            duration,
+            merge_gap=config["merge_gap"],
+            min_len=config["min_len"],
+        )
+        truth = ground_truth.get(video_id, [])
+        iou = segment_iou(predicted, truth)
+        per_video.append(
             {
                 "video_id": video_id,
-                "duration": float(group["duration"].iloc[0]),
-                "truth_labels": group["label"].to_numpy(dtype=int),
-                "ground_truth": (ground_truth or {}).get(str(video_id)),
-                "smoothed": smoothed,
+                "duration": float(duration),
+                "truth": truth,
+                "predicted": predicted,
+                "iou": float(iou),
             }
         )
 
-    results = []
-    total_positive_seconds = int((val_frame["label"] == 1).sum())
-    for threshold in thresholds:
-        for min_len in min_lens:
-            true_all = []
-            pred_all = []
-            iou_all = []
-            iou_positive = []
-
-            for video in videos:
-                truth = video["truth_labels"]
-                mask = video["smoothed"] >= threshold
-                mask = filter_short_runs(mask, min_len)
-                pred = mask.astype(int)
-
-                true_all.append(truth)
-                pred_all.append(pred)
-
-                duration = video["duration"]
-                truth_segments = video["ground_truth"]
-                if truth_segments is None:
-                    truth_segments = mask_to_segments(truth.astype(bool), duration)
-                pred_segments = mask_to_segments(mask, duration)
-                iou = segment_iou(pred_segments, truth_segments)
-                iou_all.append(iou)
-                if truth_segments:
-                    iou_positive.append(iou)
-
-            y_true = np.concatenate(true_all)
-            y_pred = np.concatenate(pred_all)
-            f1 = f1_score(y_true, y_pred, zero_division=0)
-            tp = int(((y_true == 1) & (y_pred == 1)).sum())
-            fp = int(((y_true == 0) & (y_pred == 1)).sum())
-            fn = int(((y_true == 1) & (y_pred == 0)).sum())
-            precision = tp / float(tp + fp) if (tp + fp) > 0 else 0.0
-            recall = tp / float(tp + fn) if (tp + fn) > 0 else 0.0
-            positive_iou = float(np.mean(iou_positive)) if iou_positive else 0.0
-            overall_iou = float(np.mean(iou_all)) if iou_all else 0.0
-            score = f1 + positive_iou
-
-            results.append(
+        if not truth and predicted:
+            examples["focused_fp"].append(
                 {
-                    "threshold": float(threshold),
-                    "min_len": int(min_len),
-                    "f1": float(f1),
-                    "precision": float(precision),
-                    "recall": float(recall),
-                    "temporal_iou": positive_iou,
-                    "temporal_iou_all": overall_iou,
-                    "score": float(score),
+                    "video_id": video_id,
+                    "duration": float(duration),
+                    "predicted": predicted,
                 }
             )
 
-    results = pd.DataFrame(results)
-    results = results.sort_values(
-        ["score", "f1", "temporal_iou"], ascending=False
-    ).reset_index(drop=True)
+        if truth and iou < 0.2:
+            examples["long_low_iou"].append(
+                {
+                    "video_id": video_id,
+                    "duration": float(duration),
+                    "truth": truth,
+                    "predicted": predicted,
+                    "iou": float(iou),
+                }
+            )
 
-    selected = results.iloc[0].to_dict()
-    summary = {
-        "positive_seconds": total_positive_seconds,
-        "val_videos": len(videos),
-        "positive_videos": int(sum(1 for v in videos if v["truth_labels"].sum() > 0)),
-        "results": results,
-    }
-    return selected, summary
+        for start, end in truth:
+            length = float(end) - float(start)
+            if length <= 2.0:
+                key = "short_0_2s"
+            elif length <= 5.0:
+                key = "medium_2_5s"
+            else:
+                key = "long_gt_5s"
+            best = 0.0
+            for pred_start, pred_end in predicted:
+                overlap = min(float(end), float(pred_end)) - max(
+                    float(start), float(pred_start)
+                )
+                if overlap > 0:
+                    union = (
+                        length
+                        + (float(pred_end) - float(pred_start))
+                        - overlap
+                    )
+                    best = max(best, overlap / union if union > 0 else 0.0)
+            bucket = buckets[key]
+            bucket["total"] += 1
+            bucket["ious"].append(best)
+            if best > 0:
+                bucket["hit_any"] += 1
+            if best >= 0.3:
+                bucket["hit_iou_03"] += 1
+            if key == "short_0_2s" and best == 0:
+                examples["short_missed"].append(
+                    {
+                        "video_id": video_id,
+                        "truth": [start, end],
+                        "predicted": predicted,
+                    }
+                )
 
-
-def format_notes(
-    frame,
-    train_idx,
-    val_idx,
-    model,
-    selected,
-    summary,
-    args,
-    elapsed,
-    thresholds,
-    min_lens,
-):
-    """Build the Markdown block appended to NOTES.md."""
-    train_frame = frame.iloc[train_idx]
-    val_frame = frame.iloc[val_idx]
-    train_videos = train_frame["video_id"].nunique()
-    val_videos = val_frame["video_id"].nunique()
-    train_people = train_frame["person"].nunique()
-    val_people = val_frame["person"].nunique()
-    train_positive = int((train_frame["label"] == 1).sum())
-    val_positive = int((val_frame["label"] == 1).sum())
-
-    results = summary["results"]
-    lines = []
-    lines.append("")
-    lines.append("## Training run: %s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    lines.append("")
-    lines.append("- Rows: **%d** (%d videos, %d people)" % (len(frame), frame["video_id"].nunique(), frame["person"].nunique()))
-    lines.append("- Train: **%d rows**, %d videos, %d people, %d positive seconds" % (len(train_frame), train_videos, train_people, train_positive))
-    lines.append("- Validation: **%d rows**, %d videos, %d people, %d positive seconds" % (len(val_frame), val_videos, val_people, val_positive))
-    lines.append("- Positive videos in validation: **%d/%d**" % (summary["positive_videos"], summary["val_videos"]))
-    lines.append("- Split: GroupShuffleSplit by person, test_size=%.2f, seed=%d" % (args.test_size, args.seed))
-    lines.append(
-        "- Model: LightGBM, n_estimators=%d, learning_rate=%.3f, num_leaves=%d, min_child_samples=%d, class_weight='balanced'"
-        % (
-            args.n_estimators,
-            args.learning_rate,
-            args.num_leaves,
-            args.min_child_samples,
+    for key, bucket in buckets.items():
+        total = bucket["total"]
+        bucket["hit_any_rate"] = (
+            float(bucket["hit_any"]) / float(total) if total else 0.0
         )
-    )
-    lines.append("- Smoothing window: %d seconds (centered)" % SMOOTH_WINDOW)
-    lines.append(
-        "- Search grid: thresholds %s, min segment lengths %s seconds"
-        % (list(thresholds), list(min_lens))
-    )
-    lines.append("- Runtime: %.1f seconds" % elapsed)
-    lines.append("")
-    lines.append("### Top post-processing configurations")
-    lines.append("")
-    lines.append("| threshold | min_len | F1 | precision | recall | tIoU (positive videos) | tIoU (all) | selection score |")
-    lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for _, row in results.head(12).iterrows():
-        lines.append(
-            "| %.2f | %d | %.4f | %.4f | %.4f | %.4f | %.4f | %.4f |"
+        bucket["hit_iou_03_rate"] = (
+            float(bucket["hit_iou_03"]) / float(total) if total else 0.0
+        )
+        bucket["mean_best_iou"] = (
+            float(np.mean(bucket["ious"])) if bucket["ious"] else 0.0
+        )
+        bucket.pop("ious")
+
+    per_video = sorted(per_video, key=lambda row: row["iou"])
+    examples["short_missed"] = examples["short_missed"][:10]
+    examples["long_low_iou"] = examples["long_low_iou"][:10]
+    examples["focused_fp"] = examples["focused_fp"][:10]
+    return {"buckets": buckets, "examples": examples, "per_video": per_video}
+
+
+def train(args):
+    set_seed(args.seed)
+    torch.set_num_threads(args.threads)
+
+    if args.skip_prep and os.path.exists(args.cache):
+        items = load_frame_cache(args.cache)
+        print("Loaded %d cached videos from %s" % (len(items), args.cache))
+    else:
+        items = build_frame_cache(
+            metadata_path=args.metadata,
+            cache_path=args.cache,
+            videos_dir=args.videos_dir,
+            n_pos=args.n_pos,
+            n_neg=args.n_neg,
+            seed=args.seed,
+            max_duration=args.max_duration,
+            workers=args.workers,
+            img_size=args.img_size,
+            force=args.force_frames,
+        )
+
+    if len(items) < args.min_videos:
+        raise ValueError("Not enough videos with frames to train")
+
+    if args.prepare_only:
+        positive = sum(1 for item in items if item["positive"])
+        print(
+            "Frame cache ready: %d videos (%d positive, %d negative), %d frames"
             % (
-                row["threshold"],
-                row["min_len"],
-                row["f1"],
-                row["precision"],
-                row["recall"],
-                row["temporal_iou"],
-                row["temporal_iou_all"],
-                row["score"],
+                len(items),
+                positive,
+                len(items) - positive,
+                sum(item["frames"].shape[0] for item in items),
             )
         )
-    lines.append("")
-    lines.append("### Selected configuration")
-    lines.append("")
-    lines.append("- Threshold: **%.2f**" % selected["threshold"])
-    lines.append("- Minimum segment length: **%d s**" % selected["min_len"])
-    lines.append("- Validation F1: **%.4f**" % selected["f1"])
-    lines.append("- Validation precision / recall: **%.4f / %.4f**" % (selected["precision"], selected["recall"]))
-    lines.append("- Temporal IoU on positive videos: **%.4f**" % selected["temporal_iou"])
-    lines.append("- Temporal IoU over all videos: **%.4f**" % selected["temporal_iou_all"])
-    lines.append("")
+        return None
 
-    importances = getattr(model, "feature_importances_", None)
-    if importances is not None:
-        pairs = sorted(zip(FEATURE_COLS, importances), key=lambda item: item[1], reverse=True)
-        lines.append("### Feature importance (split gain)")
-        lines.append("")
-        for name, value in pairs:
-            lines.append("- %s: %d" % (name, int(value)))
-        lines.append("")
+    ground_truth = load_ground_truth(args.metadata)
+    train_items, val_items = split_items(
+        items, test_size=args.val_size, seed=args.seed
+    )
 
-    lines.append("### Observations")
-    lines.append("")
-    lines.append(
-        "- The person-grouped split is the important guardrail here: random row splits would leak the same person's screen and idle patterns into validation."
+    train_positive = sum(
+        int(item["labels"].sum()) for item in train_items
     )
-    lines.append(
-        "- The selected rule balances frame-level F1 with temporal overlap; the selection score is F1 + tIoU(positive videos)."
+    train_total = sum(int(item["labels"].size) for item in train_items)
+    train_negative = train_total - train_positive
+    pos_weight = float(train_negative) / float(max(1, train_positive))
+    print(
+        "Train seconds: %d positive / %d negative / pos_weight %.3f"
+        % (train_positive, train_negative, pos_weight)
     )
-    if selected["recall"] < 0.5:
-        lines.append(
-            "- Recall is low at the selected point, so the conservative threshold may miss short or subtle idle periods. Lowering the threshold raises recall but adds false positives."
-        )
-    else:
-        lines.append(
-            "- Recall is reasonable at the selected point, which matters because a missed slacking segment costs recall directly."
-        )
-    if selected["temporal_iou"] < 0.35:
-        lines.append(
-            "- Temporal boundaries are coarse because predictions are on a one-second grid; the 3-second smoother also blurs isolated events."
-        )
-    lines.append(
-        "- Features are deliberately cheap and global (brightness, motion, edges, saturation). They separate code editors from video/browser content, but cannot read window titles, so some idle-looking activity will be ambiguous."
+
+    model = RedHandedNet(
+        pretrained=True,
+        dropout=args.dropout,
+        freeze_backbone_bn=args.freeze_backbone_bn,
     )
-    lines.append(
-        "- Threshold and minimum-length selection used the same person-grouped validation split that produced the reported metrics, so those numbers are mildly optimistic. A nested person split would be the stricter next step."
+    counts = parameter_counts(model)
+    print("Parameter counts: %s" % counts)
+    print(
+        "Backbone features: %s at reductions %s"
+        % (model.feature_channels, model.backbone.feature_info.reduction())
     )
-    if args.max_duration is not None:
-        lines.append(
-            "- Training videos were capped at %.0f seconds to fit the available disk while keeping a broad duration range; longer test videos rely on the per-second features and relative-position signal." % args.max_duration
+
+    backbone_params = [
+        parameter
+        for name, parameter in model.backbone.named_parameters()
+        if parameter.requires_grad
+    ]
+    head_params = [
+        parameter
+        for name, parameter in model.named_parameters()
+        if not name.startswith("backbone.") and parameter.requires_grad
+    ]
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": backbone_params, "lr": args.lr_backbone},
+            {"params": head_params, "lr": args.lr_head},
+        ],
+        weight_decay=args.weight_decay,
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.epochs), eta_min=1e-5
+    )
+    loss_function = nn.BCEWithLogitsLoss(
+        reduction="none", pos_weight=torch.tensor([pos_weight])
+    )
+
+    train_dataset = FrameSequenceDataset(train_items, img_size=args.img_size)
+    val_dataset = FrameSequenceDataset(val_items, img_size=args.img_size)
+    train_lengths = [item["frames"].shape[0] for item in train_items]
+    val_lengths = [item["frames"].shape[0] for item in val_items]
+    train_sampler = BucketBatchSampler(
+        train_lengths, batch_size=args.batch_size, shuffle=True, seed=args.seed
+    )
+    val_sampler = BucketBatchSampler(
+        val_lengths, batch_size=args.batch_size, shuffle=False
+    )
+    train_loader = DataLoader(
+        train_dataset,
+        batch_sampler=train_sampler,
+        collate_fn=collate_sequences,
+        num_workers=0,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_sampler=val_sampler,
+        collate_fn=collate_sequences,
+        num_workers=0,
+    )
+
+    history = []
+    best_score = -1.0
+    best_auc = -1.0
+    best_state = copy.deepcopy(model.state_dict())
+    best_epoch = 0
+
+    for epoch in range(1, args.epochs + 1):
+        started = time.time()
+        model.train()
+        train_loss_sum = 0.0
+        train_weight_sum = 0.0
+        for frames, labels, mask, durations, _ in train_loader:
+            optimizer.zero_grad()
+            logits = model(frames, mask, durations)
+            losses = loss_function(logits, labels)
+            loss = (losses * mask).sum() / mask.sum().clamp(min=1.0)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            weight = float(mask.sum().item())
+            train_loss_sum += float(loss.item()) * weight
+            train_weight_sum += weight
+        train_loss = train_loss_sum / max(1.0, train_weight_sum)
+
+        model.eval()
+        val_loss_sum = 0.0
+        val_weight_sum = 0.0
+        with torch.no_grad():
+            for frames, labels, mask, durations, _ in val_loader:
+                logits = model(frames, mask, durations)
+                losses = loss_function(logits, labels)
+                loss = (losses * mask).sum() / mask.sum().clamp(min=1.0)
+                weight = float(mask.sum().item())
+                val_loss_sum += float(loss.item()) * weight
+                val_weight_sum += weight
+        val_loss = val_loss_sum / max(1.0, val_weight_sum)
+
+        inference = run_inference(
+            model, val_items, batch_size=args.batch_size, threads=args.threads
         )
-    lines.append("")
-    return "\n".join(lines)
+        epoch_metrics = evaluate_config(
+            inference,
+            ground_truth,
+            threshold=0.5,
+            merge_gap=2,
+            min_len=1,
+        )
+        score = epoch_metrics["score"]
+        auc = epoch_metrics["auc"]
+        improved = auc > best_auc + 1e-6 or (
+            abs(auc - best_auc) <= 1e-6 and score > best_score
+        )
+        if improved:
+            best_score = score
+            best_auc = auc
+            best_state = copy.deepcopy(model.state_dict())
+            best_epoch = epoch
+
+        elapsed = time.time() - started
+        history.append(
+            {
+                "epoch": epoch,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "val_auc": auc,
+                "val_f1": epoch_metrics["f1"],
+                "val_precision": epoch_metrics["precision"],
+                "val_recall": epoch_metrics["recall"],
+                "val_temporal_iou": epoch_metrics["temporal_iou"],
+                "score": score,
+                "seconds": elapsed,
+                "lr_backbone": optimizer.param_groups[0]["lr"],
+                "lr_head": optimizer.param_groups[1]["lr"],
+            }
+        )
+        print(
+            "Epoch %02d/%02d train_loss=%.4f val_loss=%.4f AUC=%.4f F1=%.4f P=%.4f R=%.4f tIoU=%.4f score=%.4f %.1fs"
+            % (
+                epoch,
+                args.epochs,
+                train_loss,
+                val_loss,
+                auc,
+                epoch_metrics["f1"],
+                epoch_metrics["precision"],
+                epoch_metrics["recall"],
+                epoch_metrics["temporal_iou"],
+                score,
+                elapsed,
+            ),
+            flush=True,
+        )
+        scheduler.step()
+        if epoch - best_epoch >= args.patience:
+            print("Early stopping at epoch %d (best %d)" % (epoch, best_epoch))
+            break
+
+    print(
+        "Best epoch: %d (AUC %.4f, score %.4f)"
+        % (best_epoch, best_auc, best_score)
+    )
+    model.load_state_dict(best_state)
+    model.eval()
+
+    inference = run_inference(
+        model, val_items, batch_size=args.batch_size, threads=args.threads
+    )
+    sweep = sweep_postprocessing(inference, ground_truth)
+    best_row = sweep.iloc[0].to_dict()
+    print("\nTop post-processing configurations:")
+    print(
+        sweep.head(15)[
+            [
+                "threshold",
+                "merge_gap",
+                "min_len",
+                "precision",
+                "recall",
+                "f1",
+                "temporal_iou",
+                "negative_video_fp_rate",
+                "score",
+            ]
+        ].to_string(index=False)
+    )
+    print("\nSelected: %s" % best_row)
+
+    diagnostics = segment_diagnostics(inference, ground_truth, best_row)
+    print("\nSegment-length recall:")
+    for key, bucket in diagnostics["buckets"].items():
+        print(
+            "  %-14s total=%3d hit_any=%.3f hit_iou>=0.3=%.3f mean_best_iou=%.3f"
+            % (
+                key,
+                bucket["total"],
+                bucket["hit_any_rate"],
+                bucket["hit_iou_03_rate"],
+                bucket["mean_best_iou"],
+            )
+        )
+    print("\nShort-segment misses: %d examples" % len(diagnostics["examples"]["short_missed"]))
+    for example in diagnostics["examples"]["short_missed"][:5]:
+        print("  %s" % example)
+    print("\nFocused-video false positives: %d examples" % len(diagnostics["examples"]["focused_fp"]))
+    for example in diagnostics["examples"]["focused_fp"][:5]:
+        print("  %s" % example)
+
+    config = {
+        "backbone": BACKBONE,
+        "hf_backbone": HF_BACKBONE,
+        "out_indices": list(OUT_INDICES),
+        "img_size": int(args.img_size),
+        "embed_dim": int(EMBED_DIM),
+        "gru_hidden": int(GRU_HIDDEN),
+        "feature_channels": [int(channel) for channel in model.feature_channels],
+        "threshold": float(best_row["threshold"]),
+        "merge_gap": int(best_row["merge_gap"]),
+        "min_len": int(best_row["min_len"]),
+        "smooth_window": int(SMOOTH_WINDOW),
+        "norm_mean": [0.485, 0.456, 0.406],
+        "norm_std": [0.229, 0.224, 0.225],
+        "val_size": float(args.val_size),
+        "seed": int(args.seed),
+        "epochs": int(args.epochs),
+        "batch_size": int(args.batch_size),
+        "pos_weight": float(pos_weight),
+        "dropout": float(args.dropout),
+        "freeze_backbone_bn": bool(args.freeze_backbone_bn),
+        "lr_backbone": float(args.lr_backbone),
+        "lr_head": float(args.lr_head),
+        "weight_decay": float(args.weight_decay),
+        "patience": int(args.patience),
+        "parameter_counts": counts,
+    }
+    checkpoint = {
+        "state_dict": {key: value.cpu() for key, value in model.state_dict().items()},
+        "config": config,
+        "history": history,
+        "sweep": sweep.to_dict(orient="records"),
+        "diagnostics": diagnostics,
+        "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    torch.save(checkpoint, args.model_out)
+    size_mb = os.path.getsize(args.model_out) / (1024.0 * 1024.0)
+    print("Saved checkpoint %s (%.2f MB)" % (args.model_out, size_mb))
+
+    diagnostics_path = os.path.join(os.path.dirname(args.cache), "redhanded_training.json")
+    with open(diagnostics_path, "w") as handle:
+        json.dump(
+            {
+                "config": config,
+                "history": history,
+                "sweep": sweep.head(30).to_dict(orient="records"),
+                "diagnostics": diagnostics,
+            },
+            handle,
+            indent=2,
+        )
+    print("Saved training diagnostics to %s" % diagnostics_path)
+    return checkpoint
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Train Caught Slacking model")
-    parser.add_argument("--cache", default="features_cache.pkl")
+    parser = argparse.ArgumentParser(description="Train RedHandedNet")
     parser.add_argument("--metadata", default="train.json")
-    parser.add_argument("--model-out", default="model.joblib")
-    parser.add_argument("--notes", default="NOTES.md")
-    parser.add_argument("--test-size", type=float, default=0.2)
+    parser.add_argument("--cache", default="cache/redhanded_frames.pkl")
+    parser.add_argument("--videos-dir", default="videos")
+    parser.add_argument("--model-out", default="redhanded_net.pt")
+    parser.add_argument("--n-pos", type=int, default=125)
+    parser.add_argument("--n-neg", type=int, default=125)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--n-estimators", type=int, default=200)
-    parser.add_argument("--learning-rate", type=float, default=0.04)
-    parser.add_argument("--num-leaves", type=int, default=4)
-    parser.add_argument("--min-child-samples", type=int, default=100)
-    parser.add_argument("--max-duration", type=float, default=None)
+    parser.add_argument("--max-duration", type=float, default=60.0)
+    parser.add_argument("--val-size", type=float, default=0.2)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--lr-backbone", type=float, default=1e-4)
+    parser.add_argument("--lr-head", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--freeze-backbone-bn", action="store_true")
+    parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--img-size", type=int, default=IMG_SIZE)
+    parser.add_argument("--min-videos", type=int, default=20)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--skip-prep", action="store_true")
+    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--force-frames", action="store_true")
     return parser.parse_args(argv)
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    start_time = time.time()
-
-    frame = load_training_frame(args.cache)
-    print("Loaded %d rows from %s" % (len(frame), args.cache))
-
-    train_idx, val_idx = split_by_person(frame, args.test_size, args.seed)
-    train_frame = frame.iloc[train_idx]
-    val_frame = frame.iloc[val_idx]
-    print(
-        "Train: %d rows / %d videos / %d people"
-        % (len(train_frame), train_frame["video_id"].nunique(), train_frame["person"].nunique())
-    )
-    print(
-        "Validation: %d rows / %d videos / %d people"
-        % (len(val_frame), val_frame["video_id"].nunique(), val_frame["person"].nunique())
-    )
-
-    if train_frame["label"].nunique() < 2:
-        raise ValueError("Training split needs both positive and negative seconds")
-    if val_frame["label"].nunique() < 2:
-        raise ValueError("Validation split needs both positive and negative seconds")
-    if int(val_frame["label"].sum()) == 0:
-        raise ValueError("Validation split has no positive seconds; choose another seed")
-
-    model = make_model(
-        seed=args.seed,
-        n_estimators=args.n_estimators,
-        learning_rate=args.learning_rate,
-        num_leaves=args.num_leaves,
-        min_child_samples=args.min_child_samples,
-    )
-    model.fit(
-        train_frame[FEATURE_COLS].to_numpy(dtype=float),
-        train_frame["label"].to_numpy(dtype=int),
-    )
-    print("Model trained")
-
-    ground_truth = load_ground_truth(args.metadata)
-    selected, summary = evaluate_thresholds(
-        frame,
-        val_idx,
-        model,
-        DEFAULT_THRESHOLDS,
-        DEFAULT_MIN_LENS,
-        ground_truth=ground_truth,
-        smoothing_window=SMOOTH_WINDOW,
-    )
-    print(
-        "Selected threshold=%.2f min_len=%d F1=%.4f tIoU_pos=%.4f"
-        % (
-            selected["threshold"],
-            selected["min_len"],
-            selected["f1"],
-            selected["temporal_iou"],
-        )
-    )
-
-    bundle = {
-        "model": model,
-        "feature_cols": FEATURE_COLS,
-        "threshold": float(selected["threshold"]),
-        "min_len": int(selected["min_len"]),
-        "smoothing_window": SMOOTH_WINDOW,
-        "feature_version": FEATURE_VERSION,
-        "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
-    }
-    joblib.dump(bundle, args.model_out)
-    print("Saved model bundle to %s" % args.model_out)
-
-    elapsed = time.time() - start_time
-    notes_block = format_notes(
-        frame,
-        train_idx,
-        val_idx,
-        model,
-        selected,
-        summary,
-        args,
-        elapsed,
-        DEFAULT_THRESHOLDS,
-        DEFAULT_MIN_LENS,
-    )
-    with open(args.notes, "a") as handle:
-        handle.write(notes_block)
-    print("Appended results to %s" % args.notes)
-    return bundle
-
-
 if __name__ == "__main__":
-    main()
+    arguments = parse_args()
+    train(arguments)
