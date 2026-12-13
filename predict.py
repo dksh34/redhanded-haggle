@@ -1,82 +1,100 @@
-"""Inference for the Caught Slacking challenge.
+"""Standalone inference for RedHandedNet.
 
-Usage:
-    python predict.py path/to/video.mp4
-    python predict.py test.json --output predictions.json
-
-The trained bundle is loaded once at import time so repeated calls and batch
-inference do not pay the model-loading cost.
+The checkpoint is loaded once at import time.  The backbone is instantiated
+with ``pretrained=False`` so grading never needs Hugging Face or the internet.
 """
 
 import argparse
 import json
 import os
 import sys
+import time
 
-import joblib
+import numpy as np
+import torch
 
-from extract_features import (
-    FEATURE_VERSION,
-    SMOOTH_WINDOW,
+from data import (
+    NORM_MEAN,
+    NORM_STD,
+    decode_video_frames,
     download_video,
-    extract_video_features,
-    probabilities_to_segments,
+    mask_to_segments,
+    smooth_probabilities,
     video_path_for,
+)
+from model import (
+    EMBED_DIM,
+    GRU_HIDDEN,
+    IMG_SIZE,
+    SMOOTH_WINDOW,
+    RedHandedNet,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "model.joblib")
+CHECKPOINT_PATH = os.path.join(BASE_DIR, "redhanded_net.pt")
+torch.set_num_threads(min(8, os.cpu_count() or 1))
 
 
-def _load_bundle(path):
+def _load_checkpoint(path):
     if not os.path.exists(path):
         return None
-    bundle = joblib.load(path)
-    version = bundle.get("feature_version")
-    if version is not None and int(version) != FEATURE_VERSION:
-        raise RuntimeError(
-            "model.joblib feature version %s does not match %s"
-            % (version, FEATURE_VERSION)
-        )
-    return bundle
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    config = checkpoint.get("config", {})
+    model = RedHandedNet(
+        pretrained=False,
+        embed_dim=int(config.get("embed_dim", EMBED_DIM)),
+        gru_hidden=int(config.get("gru_hidden", GRU_HIDDEN)),
+        dropout=0.2,
+    )
+    model.load_state_dict(checkpoint["state_dict"])
+    model.eval()
+    return {"model": model, "config": config, "checkpoint": checkpoint}
 
 
-_MODEL_BUNDLE = _load_bundle(MODEL_PATH)
+_MODEL_BUNDLE = _load_checkpoint(CHECKPOINT_PATH)
 
 
 def predict(video_path, duration=None):
-    """Return slacking segments for one video as [start, end] pairs.
-
-    Args:
-        video_path: Local video file.
-        duration: Optional metadata duration.  When omitted the duration is
-            read from the video container.
-
-    Returns:
-        A list of [start, end] pairs in seconds, clamped to [0, duration].
-        Returns [] when no slacking is detected.
-    """
+    """Return slacking segments as [start, end] pairs, or [] if none."""
     if _MODEL_BUNDLE is None:
         raise RuntimeError(
-            "model.joblib not found. Run train.py before calling predict()."
+            "redhanded_net.pt not found. Train or copy the checkpoint first."
         )
 
-    features, actual_duration = extract_video_features(video_path, duration=duration)
+    config = _MODEL_BUNDLE["config"]
+    model = _MODEL_BUNDLE["model"]
+
+    frames, actual_duration = decode_video_frames(
+        video_path,
+        duration=duration,
+        img_size=int(config.get("img_size", IMG_SIZE)),
+    )
     if duration is not None and float(duration) > 0:
         effective_duration = float(duration)
     else:
-        effective_duration = actual_duration
+        effective_duration = float(actual_duration)
 
-    feature_cols = _MODEL_BUNDLE["feature_cols"]
-    matrix = features[feature_cols].to_numpy(dtype=float)
-    probabilities = _MODEL_BUNDLE["model"].predict_proba(matrix)[:, 1]
+    tensor = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
+    mean = torch.tensor(NORM_MEAN, dtype=torch.float32).view(3, 1, 1)
+    std = torch.tensor(NORM_STD, dtype=torch.float32).view(3, 1, 1)
+    tensor = (tensor - mean) / std
+    tensor = tensor.unsqueeze(0)
+    steps = tensor.shape[1]
+    mask = torch.ones(1, steps)
+    duration_tensor = torch.tensor([effective_duration], dtype=torch.float32)
 
-    return probabilities_to_segments(
-        probabilities,
-        threshold=_MODEL_BUNDLE["threshold"],
-        min_len=_MODEL_BUNDLE["min_len"],
-        duration=effective_duration,
-        window=_MODEL_BUNDLE.get("smoothing_window", SMOOTH_WINDOW),
+    with torch.no_grad():
+        logits = model(tensor, mask, duration_tensor)
+        probabilities = torch.sigmoid(logits)[0].cpu().numpy().astype(np.float64)
+
+    smoothed = smooth_probabilities(
+        probabilities, window=int(config.get("smooth_window", SMOOTH_WINDOW))
+    )
+    return mask_to_segments(
+        smoothed >= float(config["threshold"]),
+        effective_duration,
+        merge_gap=int(config.get("merge_gap", 2)),
+        min_len=int(config.get("min_len", 1)),
     )
 
 
@@ -84,27 +102,25 @@ def _load_json_input(path):
     with open(path, "r") as handle:
         payload = json.load(handle)
     if isinstance(payload, dict) and "videos" in payload:
-        records = payload["videos"]
-    elif isinstance(payload, dict) and (
+        return payload["videos"]
+    if isinstance(payload, dict) and (
         "id" in payload or "video_url" in payload or "video_path" in payload
     ):
-        records = [payload]
-    elif isinstance(payload, dict):
+        return [payload]
+    if isinstance(payload, dict):
         records = []
         for key, value in payload.items():
             if isinstance(value, dict):
                 item = dict(value)
                 item.setdefault("id", key)
                 records.append(item)
-    elif isinstance(payload, list):
-        records = payload
-    else:
-        raise ValueError("JSON input must be a list or an object with 'videos'")
-    return records
+        return records
+    if isinstance(payload, list):
+        return payload
+    raise ValueError("JSON input must be a list or an object with 'videos'")
 
 
 def predict_records(records, videos_dir=None, limit=None):
-    """Predict a batch of metadata records containing video_path or video_url."""
     if videos_dir is None:
         videos_dir = os.path.join(BASE_DIR, "videos")
     if limit:
@@ -116,7 +132,6 @@ def predict_records(records, videos_dir=None, limit=None):
         duration = record.get("duration")
         local_path = record.get("video_path")
         error = None
-
         try:
             if not local_path:
                 url = record.get("video_url")
@@ -160,7 +175,7 @@ def predict_records(records, videos_dir=None, limit=None):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Predict Caught Slacking segments")
     parser.add_argument("input", help="Video file or JSON metadata file")
-    parser.add_argument("--output", default=None, help="Write JSON output here")
+    parser.add_argument("--output", default=None)
     parser.add_argument("--videos-dir", default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--duration", type=float, default=None)
@@ -169,14 +184,13 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-
+    started = time.time()
     is_json = args.input.lower().endswith(".json")
     if is_json:
         records = _load_json_input(args.input)
-        results = predict_records(
+        payload = predict_records(
             records, videos_dir=args.videos_dir, limit=args.limit
         )
-        payload = results
     else:
         segments = predict(args.input, duration=args.duration)
         payload = {"video_path": args.input, "segments": segments}
@@ -190,6 +204,7 @@ def main(argv=None):
         print("Wrote predictions to %s" % args.output)
     else:
         print(text)
+    print("Elapsed: %.3f s" % (time.time() - started), file=sys.stderr)
     return payload
 
 
