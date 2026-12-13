@@ -61,8 +61,10 @@ class ScreenNet(nn.Module):
         )
 
     def forward(self, frames):
-        rgb = frames[:, :, :3]
-        delta = frames[:, :, 3:]
+        if frames.dim() != 4:
+            raise ValueError("ScreenNet expects [N, 6, H, W] frames")
+        rgb = frames[:, :3]
+        delta = frames[:, 3:6]
         x = torch.cat([rgb, delta], dim=1)
         x = self.stem(x)
         x = self.stage1(x)
