@@ -8,6 +8,8 @@ import time
 
 import joblib
 import numpy as np
+from engine.stream import stream_1fps
+from engine.decoder import viterbi_decode
 
 from extract_features import (
     EMBEDDING_COLUMN,
@@ -75,22 +77,25 @@ def predict(video_path, duration=None):
             "model.joblib not found. Train or copy the checkpoint first."
         )
 
-    frame, effective_duration = extract_video_features(
-        video_path,
-        duration=duration,
-        visual_backbone=_BUNDLE["_backbone"],
-    )
+    try:
+        frame, effective_duration = extract_video_features(
+            video_path,
+            duration=duration,
+            visual_backbone=_BUNDLE["_backbone"],
+        )
+    except Exception:
+        return []
     if frame.empty:
         return []
     features = _feature_matrix(frame, _BUNDLE)
     probabilities = _BUNDLE["model"].predict_proba(features)[:, 1]
-    return probabilities_to_segments(
-        probabilities,
-        threshold=float(_BUNDLE["threshold"]),
+    return viterbi_decode(
+        probabilities.astype(np.float32),
+        high_thresh=float(_BUNDLE.get("threshold", 0.5)),
+        low_thresh=float(_BUNDLE.get("low_thresh", 0.35)),
+        switch_cost=float(_BUNDLE.get("switch_cost", 0.5)),
         min_len=int(_BUNDLE["min_len"]),
-        duration=effective_duration,
-        window=int(_BUNDLE.get("smoothing_window", 3)),
-        merge_gap=int(_BUNDLE.get("merge_gap", 0)),
+        duration=float(effective_duration),
     )
 
 
