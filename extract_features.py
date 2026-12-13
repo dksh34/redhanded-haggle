@@ -21,6 +21,8 @@ import pandas as pd
 import requests
 import torch
 import timm
+from engine.stream import stream_1fps
+from engine.color_light import frame_features
 
 
 FEATURE_COLS = [
@@ -529,14 +531,87 @@ def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
 
 def _process_record(record, videos_dir, delete_video, visual_backbone):
     """Download and extract one record; return metadata rows or an error."""
-    local_path = video_path_for(record, videos_dir)
     try:
-        download_video(record["video_url"], local_path)
-        frame_df, duration = extract_video_features(
-            local_path,
-            duration=record.get("duration"),
-            visual_backbone=visual_backbone,
+        duration = float(record.get("duration") or 0.0)
+        rgb_frames = stream_1fps(
+            record["video_url"],
+            duration=duration if duration > 0 else None,
+            size=(FRAME_WIDTH, FRAME_HEIGHT),
         )
+        if rgb_frames.shape[0] == 0:
+            raise RuntimeError("PyAV returned no frames")
+        if duration <= 0:
+            duration = float(rgb_frames.shape[0])
+
+        bgr_frames = [
+            cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            for rgb in rgb_frames
+        ]
+        rows = []
+        previous_gray = None
+        for second, bgr in enumerate(bgr_frames):
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            saturation = hsv[:, :, 1]
+            edges = cv2.Canny(gray, 100, 200)
+            motion = (
+                0.0
+                if previous_gray is None
+                else float(np.mean(cv2.absdiff(gray, previous_gray))) / 255.0
+            )
+            rows.append(
+                {
+                    "second": second,
+                    "brightness_mean": float(gray.mean()) / 255.0,
+                    "brightness_std": float(gray.std()) / 255.0,
+                    "motion": motion,
+                    "edge_density": float((edges > 0).mean()),
+                    "saturation_mean": float(saturation.mean()) / 255.0,
+                    "saturation_std": float(saturation.std()) / 255.0,
+                }
+            )
+            previous_gray = gray
+        frame_df = pd.DataFrame(rows)
+        motion = frame_df["motion"]
+        frame_df["motion_roll3_mean"] = motion.rolling(3, min_periods=1).mean()
+        frame_df["motion_roll3_std"] = motion.rolling(3, min_periods=1).std(ddof=0).fillna(0.0)
+        frame_df["motion_roll7_mean"] = motion.rolling(7, min_periods=1).mean()
+        frame_df["motion_roll7_std"] = motion.rolling(7, min_periods=1).std(ddof=0).fillna(0.0)
+        frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
+        frame_df["duration"] = duration
+
+        visual_embeddings = extract_visual_embeddings(
+            bgr_frames,
+            visual_backbone,
+        )
+        frame_df[EMBEDDING_COLUMN] = [
+            visual_embeddings[index].copy()
+            for index in range(frame_df.shape[0])
+        ]
+        cos_prev1 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        cos_prev3 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        l2_delta = np.zeros(frame_df.shape[0], dtype=np.float32)
+        if frame_df.shape[0] > 1:
+            previous = visual_embeddings[:-1]
+            current = visual_embeddings[1:]
+            dot = np.sum(previous * current, axis=1)
+            norms = np.linalg.norm(previous, axis=1) * np.linalg.norm(current, axis=1)
+            cos_prev1[1:] = np.divide(dot, norms, out=np.zeros_like(dot), where=norms > 1e-8)
+            l2_delta[1:] = np.linalg.norm(current - previous, axis=1)
+        if frame_df.shape[0] > 3:
+            previous = visual_embeddings[:-3]
+            current = visual_embeddings[3:]
+            dot = np.sum(previous * current, axis=1)
+            norms = np.linalg.norm(previous, axis=1) * np.linalg.norm(current, axis=1)
+            cos_prev3[3:] = np.divide(dot, norms, out=np.zeros_like(dot), where=norms > 1e-8)
+        frame_df["cos_t_prev1"] = cos_prev1
+        frame_df["cos_t_prev3"] = cos_prev3
+        frame_df["l2_embedding_delta"] = l2_delta
+
+        behavioral = frame_features(rgb_frames)
+        behavioral_frame = pd.DataFrame(behavioral)
+        for column in behavioral_frame.columns:
+            frame_df[column] = behavioral_frame[column].to_numpy()
     except Exception as exc:
         return None, "%s: %s" % (record.get("id", "?"), exc)
 
@@ -570,8 +645,11 @@ def build_features_cache(
     with open(metadata_path, "r") as handle:
         records = json.load(handle)
 
-    n_pos = limit // 2 + (limit % 2)
-    n_neg = limit // 2
+    n_pos = 160
+    n_neg = 640
+    if limit != 800:
+        n_pos = limit // 2 + (limit % 2)
+        n_neg = limit // 2
     selected = select_balanced_records(
         records, n_pos, n_neg, seed=seed, max_duration=max_duration
     )
