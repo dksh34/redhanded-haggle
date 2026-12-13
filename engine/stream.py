@@ -1,11 +1,9 @@
 """Zero-disk 1 FPS RGB frame streaming with PyAV."""
 
-import io
 import time
 
 import av
 import numpy as np
-import requests
 
 
 def open_source(source, timeout=30, retries=3):
@@ -14,20 +12,25 @@ def open_source(source, timeout=30, retries=3):
         try:
             if hasattr(source, "read"):
                 source.seek(0)
-                return av.open(source, mode="r")
+                return av.open(
+                    source,
+                    mode="r",
+                    timeout=(10, timeout),
+                )
             if isinstance(source, str) and (
                 source.startswith("http://") or source.startswith("https://")
             ):
-                response = requests.get(
+                return av.open(
                     source,
-                    stream=True,
+                    mode="r",
+                    options={"user_agent": "redhanded-haggle/1.0"},
                     timeout=(10, timeout),
-                    headers={"User-Agent": "redhanded-haggle/1.0"},
                 )
-                response.raise_for_status()
-                data = response.content
-                return av.open(io.BytesIO(data), mode="r")
-            return av.open(source, mode="r")
+            return av.open(
+                source,
+                mode="r",
+                timeout=(10, timeout),
+            )
         except Exception as exc:
             last_error = exc
             if attempt + 1 < retries:
@@ -41,7 +44,6 @@ def stream_1fps(source, duration=None, size=(160, 160), timeout=30):
     previous_pts = None
     try:
         stream = container.streams.video[0]
-        time_base = stream.time_base
         for frame in container.decode(stream):
             timestamp = float(frame.time or 0.0)
             if previous_pts is not None and timestamp < previous_pts:
