@@ -529,7 +529,7 @@ def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
     return selected
 
 
-def _process_record(record, visual_backbone, screen_size=96):
+def _process_record(record, screen_size=96):
     """Stream one record in memory and extract all engine features."""
     duration = _safe_duration(record)
     try:
@@ -600,39 +600,6 @@ def _process_record(record, visual_backbone, screen_size=96):
         frame_df["motion_roll7_std"] = motion.rolling(7, min_periods=1).std(ddof=0).fillna(0.0)
         frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
         frame_df["duration"] = duration
-
-        visual_embeddings = extract_visual_embeddings(
-            [cv2.cvtColor(frame, cv2.COLOR_RGB2BGR) for frame in rgb_frames],
-            visual_backbone,
-        )
-        frame_df[EMBEDDING_COLUMN] = [
-            visual_embeddings[index].copy()
-            for index in range(frame_df.shape[0])
-        ]
-        cos_prev1 = np.zeros(frame_df.shape[0], dtype=np.float32)
-        cos_prev3 = np.zeros(frame_df.shape[0], dtype=np.float32)
-        cos_prev7 = np.zeros(frame_df.shape[0], dtype=np.float32)
-        l2_delta = np.zeros(frame_df.shape[0], dtype=np.float32)
-        for lag, target in ((1, cos_prev1), (3, cos_prev3), (7, cos_prev7)):
-            if frame_df.shape[0] > lag:
-                previous = visual_embeddings[:-lag]
-                current = visual_embeddings[lag:]
-                dot = np.sum(previous * current, axis=1)
-                norms = np.linalg.norm(previous, axis=1) * np.linalg.norm(current, axis=1)
-                target[lag:] = np.divide(
-                    dot,
-                    norms,
-                    out=np.zeros_like(dot),
-                    where=norms > 1e-8,
-                )
-        if frame_df.shape[0] > 1:
-            previous = visual_embeddings[:-1]
-            current = visual_embeddings[1:]
-            l2_delta[1:] = np.linalg.norm(current - previous, axis=1)
-        frame_df["cos_t_prev1"] = cos_prev1
-        frame_df["cos_t_prev3"] = cos_prev3
-        frame_df["cos_t_prev7"] = cos_prev7
-        frame_df["l2_embedding_delta"] = l2_delta
 
         behavioral = frame_features(rgb_frames)
         behavioral_frame = pd.DataFrame(behavioral)
@@ -723,8 +690,6 @@ def build_features_cache(
     pending = [r for r in selected if str(r["id"]) not in processed]
     print("%d videos still need features" % len(pending))
 
-    visual_backbone = build_visual_backbone(pretrained=True)
-
     frames = [] if cached.empty else [cached]
     errors = []
     completed = 0
@@ -735,7 +700,6 @@ def build_features_cache(
             executor.submit(
                 _process_record,
                 record,
-                visual_backbone,
             ): record
             for record in pending
         }
@@ -797,6 +761,37 @@ def build_features_cache(
 
     merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     merged.to_pickle(cache_path)
+    screen_items = locals().get("screen_items", {})
+    positives = []
+    negatives = []
+    used_people = set()
+    rng = random.Random(seed)
+    screen_ids = list(screen_items.keys())
+    rng.shuffle(screen_ids)
+    for record_id in screen_ids:
+        _, positive, person = screen_items[record_id]
+        person_key = person if person else "id:" + record_id
+        if person_key in used_people:
+            continue
+        used_people.add(person_key)
+        if positive and len(positives) < 500:
+            positives.append(record_id)
+        elif not positive and len(negatives) < 500:
+            negatives.append(record_id)
+        if len(positives) >= 500 and len(negatives) >= 500:
+            break
+    balanced_ids = set(positives + negatives)
+    pd.to_pickle(
+        {
+            record_id: screen_items[record_id]
+            for record_id in balanced_ids
+        },
+        "screen_frames_cache.pkl",
+    )
+    print(
+        "Balanced screen cache: %d positive, %d negative"
+        % (len(positives), len(negatives))
+    )
     final_ids = set(str(v) for v in merged["video_id"].unique()) if not merged.empty else set()
     print(
         "Saved %d rows for %d/%d selected videos to %s"
