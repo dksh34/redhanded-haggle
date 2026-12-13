@@ -19,6 +19,8 @@ import cv2
 import numpy as np
 import pandas as pd
 import requests
+import torch
+import timm
 
 
 FEATURE_COLS = [
@@ -36,8 +38,16 @@ FEATURE_COLS = [
     "duration",
 ]
 
+VISUAL_COLS = ["cos_t_prev1", "cos_t_prev3", "l2_embedding_delta"]
+BACKBONE_NAME = "mobilenetv3_small_050.lamb_in1k"
+HF_BACKBONE_NAME = "timm/mobilenetv3_small_050.lamb_in1k"
+EMBEDDING_COLUMN = "visual_embedding"
+BACKBONE_BATCH_SIZE = 32
 FRAME_WIDTH = 160
-FRAME_HEIGHT = 90
+FRAME_HEIGHT = 160
+NORM_MEAN = (0.485, 0.456, 0.406)
+NORM_STD = (0.229, 0.224, 0.225)
+
 SMOOTH_WINDOW = 3
 FEATURE_VERSION = 1
 
@@ -122,7 +132,51 @@ def _read_frame_at(cap, second, duration, fps):
     return frame
 
 
-def extract_video_features(video_path, duration=None):
+def build_visual_backbone(pretrained=True):
+    """Create the shared visual backbone with optional pretrained weights."""
+    model_name = (
+        "hf-hub:timm/mobilenetv3_small_050.lamb_in1k"
+        if pretrained
+        else BACKBONE_NAME
+    )
+    model = timm.create_model(
+        model_name,
+        pretrained=pretrained,
+        num_classes=0,
+    )
+    model.eval()
+    return model
+
+
+def extract_visual_embeddings(frames, backbone, batch_size=BACKBONE_BATCH_SIZE):
+    """Encode RGB uint8 frames into one embedding per second."""
+    if not frames:
+        return np.zeros((0, 0), dtype=np.float32)
+
+    tensors = []
+    mean = torch.tensor(NORM_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(NORM_STD, dtype=torch.float32).view(1, 3, 1, 1)
+    for frame in frames:
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        rgb = cv2.resize(
+            rgb,
+            (FRAME_WIDTH, FRAME_HEIGHT),
+            interpolation=cv2.INTER_AREA,
+        )
+        tensor = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+        tensor = tensor.unsqueeze(0)
+        tensors.append((tensor - mean) / std)
+
+    embeddings = []
+    with torch.no_grad():
+        for start in range(0, len(tensors), batch_size):
+            batch = torch.cat(tensors[start:start + batch_size], dim=0)
+            output = backbone(batch)
+            embeddings.append(output.cpu().numpy().astype(np.float32))
+    return np.concatenate(embeddings, axis=0)
+
+
+def extract_video_features(video_path, duration=None, visual_backbone=None):
     """Extract one row per second for a video.
 
     Args:
@@ -156,6 +210,7 @@ def extract_video_features(video_path, duration=None):
         n_seconds = max(1, n_seconds)
 
         rows = []
+        visual_frames = []
         previous_gray = None
         previous_saturation = 0.0
         previous_brightness = 0.0
@@ -185,11 +240,15 @@ def extract_video_features(video_path, duration=None):
                     gray = previous_gray.copy()
                 else:
                     gray = np.zeros((FRAME_HEIGHT, FRAME_WIDTH), dtype=np.uint8)
+                frame = np.zeros(
+                    (FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8
+                )
                 brightness_mean = previous_brightness
                 brightness_std = 0.0
                 saturation_mean = previous_saturation
                 saturation_std = 0.0
                 edge_density = previous_edges
+            visual_frames.append(frame.copy())
 
             if previous_gray is None:
                 motion = 0.0
@@ -233,7 +292,58 @@ def extract_video_features(video_path, duration=None):
         )
         frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
         frame_df["duration"] = duration
-        frame_df = frame_df[["second"] + FEATURE_COLS]
+
+        if visual_backbone is None:
+            visual_backbone = build_visual_backbone(pretrained=True)
+        visual_embeddings = extract_visual_embeddings(
+            visual_frames, visual_backbone
+        )
+        if visual_embeddings.shape[0] != frame_df.shape[0]:
+            visual_embeddings = np.zeros(
+                (frame_df.shape[0], 576), dtype=np.float32
+            )
+
+        frame_df[EMBEDDING_COLUMN] = [
+            visual_embeddings[index].copy()
+            for index in range(frame_df.shape[0])
+        ]
+        cos_prev1 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        cos_prev3 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        l2_delta = np.zeros(frame_df.shape[0], dtype=np.float32)
+        if frame_df.shape[0] > 1:
+            previous = visual_embeddings[:-1]
+            current = visual_embeddings[1:]
+            dot = np.sum(previous * current, axis=1)
+            norms = np.linalg.norm(previous, axis=1) * np.linalg.norm(
+                current, axis=1
+            )
+            cos_prev1[1:] = np.divide(
+                dot,
+                norms,
+                out=np.zeros_like(dot),
+                where=norms > 1e-8,
+            )
+            l2_delta[1:] = np.linalg.norm(current - previous, axis=1)
+        if frame_df.shape[0] > 3:
+            previous = visual_embeddings[:-3]
+            current = visual_embeddings[3:]
+            dot = np.sum(previous * current, axis=1)
+            norms = np.linalg.norm(previous, axis=1) * np.linalg.norm(
+                current, axis=1
+            )
+            cos_prev3[3:] = np.divide(
+                dot,
+                norms,
+                out=np.zeros_like(dot),
+                where=norms > 1e-8,
+            )
+        frame_df["cos_t_prev1"] = cos_prev1
+        frame_df["cos_t_prev3"] = cos_prev3
+        frame_df["l2_embedding_delta"] = l2_delta
+
+        frame_df = frame_df[
+            ["second"] + FEATURE_COLS + VISUAL_COLS + [EMBEDDING_COLUMN]
+        ]
         return frame_df, duration
     finally:
         cap.release()
@@ -298,13 +408,27 @@ def mask_to_segments(mask, duration):
 
 
 def probabilities_to_segments(
-    probabilities, threshold, min_len, duration, window=SMOOTH_WINDOW
+    probabilities,
+    threshold,
+    min_len,
+    duration,
+    window=SMOOTH_WINDOW,
+    merge_gap=0,
 ):
-    """Smooth, threshold, remove short runs, and merge to segments."""
+    """Smooth, threshold, filter short runs, and merge close runs."""
     smoothed = smooth_probabilities(probabilities, window=window)
     mask = smoothed >= float(threshold)
     mask = filter_short_runs(mask, int(min_len))
-    return mask_to_segments(mask, duration)
+    segments = mask_to_segments(mask, duration)
+    if merge_gap > 0:
+        merged = []
+        for start, end in segments:
+            if merged and float(start) - float(merged[-1][1]) <= float(merge_gap):
+                merged[-1][1] = end
+            else:
+                merged.append([start, end])
+        segments = merged
+    return segments
 
 
 def _merge_intervals(segments):
@@ -378,23 +502,40 @@ def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
         records = [
             r for r in records if _safe_duration(r) <= float(max_duration)
         ]
-    positives = [r for r in records if r.get("segments")]
-    negatives = [r for r in records if not r.get("segments")]
     rng = random.Random(seed)
-    rng.shuffle(positives)
-    rng.shuffle(negatives)
-    selected = positives[:n_pos] + negatives[:n_neg]
+    rng.shuffle(records)
+
+    positives = []
+    negatives = []
+    used_people = set()
+    for record in records:
+        person = str(record.get("person", "") or "")
+        person_key = person if person else "id:" + str(record.get("id", ""))
+        if person_key in used_people:
+            continue
+        if record.get("segments"):
+            if len(positives) < n_pos:
+                positives.append(record)
+                used_people.add(person_key)
+        elif len(negatives) < n_neg:
+            negatives.append(record)
+            used_people.add(person_key)
+        if len(positives) >= n_pos and len(negatives) >= n_neg:
+            break
+    selected = positives + negatives
     rng.shuffle(selected)
     return selected
 
 
-def _process_record(record, videos_dir, delete_video):
+def _process_record(record, videos_dir, delete_video, visual_backbone):
     """Download and extract one record; return metadata rows or an error."""
     local_path = video_path_for(record, videos_dir)
     try:
         download_video(record["video_url"], local_path)
         frame_df, duration = extract_video_features(
-            local_path, duration=record.get("duration")
+            local_path,
+            duration=record.get("duration"),
+            visual_backbone=visual_backbone,
         )
     except Exception as exc:
         return None, "%s: %s" % (record.get("id", "?"), exc)
@@ -418,9 +559,9 @@ def build_features_cache(
     metadata_path="train.json",
     videos_dir="videos",
     cache_path="features_cache.pkl",
-    limit=250,
+    limit=800,
     seed=42,
-    workers=4,
+    workers=8,
     delete_videos=False,
     force=False,
     max_duration=None,
@@ -468,6 +609,8 @@ def build_features_cache(
     pending = [r for r in selected if str(r["id"]) not in processed]
     print("%d videos still need features" % len(pending))
 
+    visual_backbone = build_visual_backbone(pretrained=True)
+
     frames = [] if cached.empty else [cached]
     errors = []
     completed = 0
@@ -475,7 +618,13 @@ def build_features_cache(
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
-            executor.submit(_process_record, record, videos_dir, delete_videos): record
+            executor.submit(
+                _process_record,
+                record,
+                videos_dir,
+                delete_videos,
+                visual_backbone,
+            ): record
             for record in pending
         }
         for future in as_completed(futures):
@@ -518,9 +667,9 @@ def parse_args(argv=None):
     parser.add_argument("--metadata", default="train.json")
     parser.add_argument("--videos-dir", default="videos")
     parser.add_argument("--cache", default="features_cache.pkl")
-    parser.add_argument("--limit", type=int, default=250)
+    parser.add_argument("--limit", type=int, default=800)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--delete-videos", action="store_true")
     parser.add_argument("--max-duration", type=float, default=None)
     parser.add_argument("--force", action="store_true")

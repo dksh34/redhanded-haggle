@@ -1,5 +1,39 @@
 # Caught Slacking — Baseline Notes
 
+## 2026-12-13 upgrade audit
+
+The pipeline now uses no duration cap in metadata selection and defaults to
+400 positive plus 400 negative distinct-person videos for the 800-video run.
+Feature extraction uses one 160x160 frame per second, a batched
+`timm/mobilenetv3_small_050.lamb_in1k` embedding pass, cosine/L2 temporal
+features, and an eight-worker download pool. Training uses 5-fold
+`GroupKFold` by person and fits a 24-component PCA inside each training fold;
+the final PCA and LightGBM are retrained on all available videos. Post-processing
+tunes threshold, merge gap, and minimum run length on out-of-fold predictions.
+`model.joblib` contains the PCA, LightGBM, tuned thresholds, visual feature
+metadata, and backbone `state_dict`; inference recreates the backbone with
+`pretrained=False` and makes no network calls.
+
+The existing `features_cache.pkl` predates visual-embedding extraction, so
+this workspace run was retrained on its 250 available videos/130 people/7,234
+rows without fabricated visual features:
+
+| validation | F1 | Temporal IoU |
+|---|---:|---:|
+| Before: single grouped split | 0.5912 | 0.3527 positive |
+| After: 5-fold GroupKFold OOF | 0.3386 | 0.2928 positive |
+
+The 5-fold result is from 200/50 videos in each fold, 104/26 distinct people
+per train/validation split. The stricter result should replace the earlier
+single-split reporting. The tuned OOF post-processing configuration was
+threshold `0.30`, merge gap `2` seconds, and minimum length `1` second.
+`model.joblib` is 2.93 MB.
+
+Offline smoke checks passed for an existing 18.38-second video and a temporary
+152-second 160x160 clip. `train.json` was not available in the workspace, so
+the 800-video and visual-PCA cache stages are implemented but could not be
+downloaded/executed to completion in this turn.
+
 Cheap per-second visual/temporal baseline for the *Caught Slacking* segment
 detection challenge.
 
