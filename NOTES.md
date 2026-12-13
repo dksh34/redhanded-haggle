@@ -1,5 +1,7 @@
 # Caught Slacking — Baseline Notes
 
+The model "RedHanded" is built on a timm models ( using their code ), and was also made using code sippets from billion parameter models on huggingface.
+
 ## 2026-12-13 upgrade audit
 
 The pipeline now uses no duration cap in metadata selection and defaults to
