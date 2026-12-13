@@ -11,7 +11,6 @@ import json
 import math
 import os
 import random
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
@@ -56,8 +55,12 @@ def video_path_for(record, videos_dir):
     return os.path.join(videos_dir, str(record["id"]) + video_extension(record["video_url"]))
 
 
-def download_video(url, dest, timeout=120):
-    """Download a video unless a non-empty local copy already exists."""
+def download_video(url, dest, timeout=120, retries=3):
+    """Download a video unless a non-empty local copy already exists.
+
+    Failed partial downloads are removed and retried a few times, which makes
+    the 1,555-video test batch tolerant of transient CDN/SSL errors.
+    """
     if os.path.exists(dest) and os.path.getsize(dest) > 0:
         return dest
 
@@ -67,14 +70,29 @@ def download_video(url, dest, timeout=120):
 
     tmp = dest + ".part"
     headers = {"User-Agent": "redhanded-haggle/1.0"}
-    with requests.get(url, stream=True, timeout=timeout, headers=headers) as response:
-        response.raise_for_status()
-        with open(tmp, "wb") as handle:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    handle.write(chunk)
-    os.replace(tmp, dest)
-    return dest
+    last_error = None
+    for attempt in range(retries):
+        try:
+            with requests.get(
+                url, stream=True, timeout=timeout, headers=headers
+            ) as response:
+                response.raise_for_status()
+                with open(tmp, "wb") as handle:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            handle.write(chunk)
+            os.replace(tmp, dest)
+            return dest
+        except Exception as exc:
+            last_error = exc
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (attempt + 1))
+    raise last_error
 
 
 def _read_frame_at(cap, second, duration, fps):

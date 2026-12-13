@@ -13,7 +13,6 @@ import json
 import os
 
 import joblib
-import numpy as np
 
 from extract_features import (
     download_video,

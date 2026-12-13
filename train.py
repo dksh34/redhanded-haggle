@@ -84,15 +84,21 @@ def split_by_person(frame, test_size=0.2, seed=42):
     return train_idx, val_idx
 
 
-def make_model(seed=42, n_estimators=400, learning_rate=0.05):
-    """LightGBM classifier with balanced class weights."""
+def make_model(
+    seed=42,
+    n_estimators=200,
+    learning_rate=0.04,
+    num_leaves=4,
+    min_child_samples=100,
+):
+    """Shallow, regularized LightGBM classifier with balanced class weights."""
     return LGBMClassifier(
         objective="binary",
         n_estimators=n_estimators,
         learning_rate=learning_rate,
-        num_leaves=31,
+        num_leaves=num_leaves,
         max_depth=-1,
-        min_child_samples=50,
+        min_child_samples=min_child_samples,
         subsample=0.8,
         subsample_freq=1,
         colsample_bytree=0.8,
@@ -232,7 +238,15 @@ def format_notes(
     lines.append("- Validation: **%d rows**, %d videos, %d people, %d positive seconds" % (len(val_frame), val_videos, val_people, val_positive))
     lines.append("- Positive videos in validation: **%d/%d**" % (summary["positive_videos"], summary["val_videos"]))
     lines.append("- Split: GroupShuffleSplit by person, test_size=%.2f, seed=%d" % (args.test_size, args.seed))
-    lines.append("- Model: LightGBM, n_estimators=%d, learning_rate=%.3f, class_weight='balanced'" % (args.n_estimators, args.learning_rate))
+    lines.append(
+        "- Model: LightGBM, n_estimators=%d, learning_rate=%.3f, num_leaves=%d, min_child_samples=%d, class_weight='balanced'"
+        % (
+            args.n_estimators,
+            args.learning_rate,
+            args.num_leaves,
+            args.min_child_samples,
+        )
+    )
     lines.append("- Smoothing window: %d seconds (centered)" % SMOOTH_WINDOW)
     lines.append("- Search grid: thresholds %s, min segment lengths %s seconds" % (list(DEFAULT_THRESHOLDS), DEFAULT_MIN_LENS))
     lines.append("- Runtime: %.1f seconds" % elapsed)
@@ -317,8 +331,10 @@ def parse_args(argv=None):
     parser.add_argument("--notes", default="NOTES.md")
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--n-estimators", type=int, default=400)
-    parser.add_argument("--learning-rate", type=float, default=0.05)
+    parser.add_argument("--n-estimators", type=int, default=200)
+    parser.add_argument("--learning-rate", type=float, default=0.04)
+    parser.add_argument("--num-leaves", type=int, default=4)
+    parser.add_argument("--min-child-samples", type=int, default=100)
     parser.add_argument("--max-duration", type=float, default=None)
     return parser.parse_args(argv)
 
@@ -349,6 +365,8 @@ def main(argv=None):
         seed=args.seed,
         n_estimators=args.n_estimators,
         learning_rate=args.learning_rate,
+        num_leaves=args.num_leaves,
+        min_child_samples=args.min_child_samples,
     )
     model.fit(
         train_frame[FEATURE_COLS].to_numpy(dtype=float),

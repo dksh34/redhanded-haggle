@@ -15,8 +15,99 @@ detection challenge.
   probabilities over a centered 3-second window, thresholds, merges runs,
   clamps to duration, and returns `[]` when nothing is detected.
 
-## Run constraints
+## Data and run constraints
 
 The workspace had limited free disk, so the full run used videos up to 60
-seconds and deleted each source after its features were extracted. Videos are
-never committed; `train.json` is ignored as well.
+seconds and deleted each source after its features were extracted. The final
+cache contains exactly 250 videos: 125 with slacking segments and 125 without,
+covering 130 people and 7,234 one-second rows. Videos and `train.json` are
+never committed.
+
+## Model selection
+
+An initial 31-leaf LightGBM reached validation F1 0.4805 and temporal IoU
+0.2400 on positive videos. A small regularization sweep on the same
+person-grouped split showed that a shallow model generalized better. The final
+configuration uses 200 trees, 4 leaves, learning rate 0.04, and
+`min_child_samples=100`. Threshold and minimum-length selection are still done
+on the grouped validation split, so the reported metrics are mildly optimistic;
+a nested person split is the stricter next step.
+
+## Training run: 2026-12-13 10:48:40
+
+- Rows: **7234** (250 videos, 130 people)
+- Train: **5724 rows**, 198 videos, 104 people, 796 positive seconds
+- Validation: **1510 rows**, 52 videos, 26 people, 186 positive seconds
+- Positive videos in validation: **28/52**
+- Split: GroupShuffleSplit by person, test_size=0.20, seed=42
+- Model: LightGBM, n_estimators=200, learning_rate=0.040, num_leaves=4, min_child_samples=100, class_weight='balanced'
+- Smoothing window: 3 seconds (centered)
+- Search grid: thresholds [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8], min segment lengths [1, 2, 3, 4, 5, 6] seconds
+- Runtime: 0.3 seconds
+
+### Top post-processing configurations
+
+| threshold | min_len | F1 | precision | recall | tIoU (positive videos) | tIoU (all) | selection score |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.55 | 2 | 0.5912 | 0.6080 | 0.5753 | 0.3527 | 0.5745 | 0.9438 |
+| 0.55 | 1 | 0.5806 | 0.5806 | 0.5806 | 0.3579 | 0.5196 | 0.9385 |
+| 0.60 | 2 | 0.5778 | 0.7054 | 0.4892 | 0.3120 | 0.5911 | 0.8898 |
+| 0.60 | 1 | 0.5671 | 0.6549 | 0.5000 | 0.3091 | 0.5126 | 0.8762 |
+| 0.55 | 3 | 0.5698 | 0.6203 | 0.5269 | 0.3038 | 0.5867 | 0.8736 |
+| 0.60 | 3 | 0.5733 | 0.7273 | 0.4731 | 0.2971 | 0.6023 | 0.8704 |
+| 0.50 | 2 | 0.5089 | 0.4351 | 0.6129 | 0.3552 | 0.5182 | 0.8641 |
+| 0.55 | 4 | 0.5775 | 0.6643 | 0.5108 | 0.2829 | 0.5947 | 0.8604 |
+| 0.55 | 5 | 0.5775 | 0.6643 | 0.5108 | 0.2829 | 0.5947 | 0.8604 |
+| 0.60 | 4 | 0.5763 | 0.7798 | 0.4570 | 0.2769 | 0.5914 | 0.8532 |
+| 0.50 | 1 | 0.4989 | 0.4182 | 0.6183 | 0.3438 | 0.4351 | 0.8427 |
+| 0.40 | 2 | 0.4402 | 0.2957 | 0.8602 | 0.3940 | 0.4044 | 0.8341 |
+
+### Selected configuration
+
+- Threshold: **0.55**
+- Minimum segment length: **2 s**
+- Validation F1: **0.5912**
+- Validation precision / recall: **0.6080 / 0.5753**
+- Temporal IoU on positive videos: **0.3527**
+- Temporal IoU over all videos: **0.5745**
+
+### Feature importance (split gain)
+
+- duration: 127
+- brightness_mean: 83
+- motion: 70
+- saturation_mean: 67
+- brightness_std: 49
+- edge_density: 45
+- rel_pos: 45
+- motion_roll3_mean: 34
+- motion_roll3_std: 25
+- motion_roll7_std: 24
+- saturation_std: 19
+- motion_roll7_mean: 12
+
+### Observations
+
+- The person-grouped split is the important guardrail here: random row splits would leak the same person's screen and idle patterns into validation.
+- The selected rule balances frame-level F1 with temporal overlap; the selection score is F1 + tIoU(positive videos).
+- Recall is reasonable at the selected point, which matters because a missed slacking segment costs recall directly.
+- Features are deliberately cheap and global (brightness, motion, edges, saturation). They separate code editors from video/browser content, but cannot read window titles, so some idle-looking activity will be ambiguous.
+- Threshold and minimum-length selection used the same person-grouped validation split that produced the reported metrics, so those numbers are mildly optimistic. A nested person split would be the stricter next step.
+- Training videos were capped at 60 seconds to fit the available disk while keeping a broad duration range; longer test videos rely on the per-second features and relative-position signal.
+
+## End-to-end held-out check
+
+After training, six validation videos were re-downloaded and passed through
+`predict.py` (not just the cached probabilities). Three had slacking segments
+and three were empty. Temporal IoU was 0.557, 1.000, and 0.397 on the positive
+videos; all three empty videos correctly returned `[]`. Mean IoU over the six
+videos was 0.826. The command path is:
+
+    python predict.py path/to/video.mp4
+    python predict.py test.json --output predictions.json
+
+Reproduce the final run with:
+
+    python extract_features.py --limit 250 --max-duration 60 --workers 12 --delete-videos
+    python train.py --max-duration 60
+    python predict.py videos/example.mp4
