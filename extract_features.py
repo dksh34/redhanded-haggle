@@ -21,6 +21,8 @@ import pandas as pd
 import requests
 import torch
 import timm
+from engine.stream import stream_1fps
+from engine.color_light import frame_features
 
 
 FEATURE_COLS = [
@@ -527,19 +529,117 @@ def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
     return selected
 
 
-def _process_record(record, videos_dir, delete_video, visual_backbone):
-    """Download and extract one record; return metadata rows or an error."""
-    local_path = video_path_for(record, videos_dir)
+def _process_record(record, visual_backbone, screen_size=96):
+    """Stream one record in memory and extract all engine features."""
+    duration = _safe_duration(record)
     try:
-        download_video(record["video_url"], local_path)
-        frame_df, duration = extract_video_features(
-            local_path,
-            duration=record.get("duration"),
-            visual_backbone=visual_backbone,
+        rgb_frames = stream_1fps(
+            record["video_url"],
+            duration=duration if duration > 0 else None,
+            size=(FRAME_WIDTH, FRAME_HEIGHT),
         )
-    except Exception as exc:
-        return None, "%s: %s" % (record.get("id", "?"), exc)
+        if rgb_frames.shape[0] == 0:
+            raise RuntimeError("PyAV returned no frames")
+        if duration <= 0:
+            duration = float(rgb_frames.shape[0])
 
+        frame_rows = []
+        previous_gray = None
+        previous_bgr = None
+        screen_frames = np.zeros(
+            (rgb_frames.shape[0], screen_size, screen_size, 6),
+            dtype=np.uint8,
+        )
+        for index, rgb in enumerate(rgb_frames):
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+            saturation = hsv[:, :, 1]
+            edges = cv2.Canny(gray, 100, 200)
+            motion = (
+                0.0 if previous_gray is None
+                else float(np.mean(cv2.absdiff(gray, previous_gray))) / 255.0
+            )
+            frame_rows.append(
+                {
+                    "second": index,
+                    "brightness_mean": float(gray.mean()) / 255.0,
+                    "brightness_std": float(gray.std()) / 255.0,
+                    "motion": motion,
+                    "edge_density": float((edges > 0).mean()),
+                    "saturation_mean": float(saturation.mean()) / 255.0,
+                    "saturation_std": float(saturation.std()) / 255.0,
+                }
+            )
+            previous_gray = gray
+            small_rgb = cv2.resize(
+                rgb,
+                (screen_size, screen_size),
+                interpolation=cv2.INTER_AREA,
+            )
+            if previous_bgr is None:
+                difference = np.zeros((screen_size, screen_size, 3), dtype=np.uint8)
+            else:
+                difference = cv2.absdiff(
+                    cv2.resize(
+                        cv2.cvtColor(previous_bgr, cv2.COLOR_BGR2RGB),
+                        (screen_size, screen_size),
+                        interpolation=cv2.INTER_AREA,
+                    ),
+                    small_rgb,
+                )
+            screen_frames[index, :, :, :3] = small_rgb
+            screen_frames[index, :, :, 3:] = difference
+            previous_bgr = bgr
+
+        frame_df = pd.DataFrame(frame_rows)
+        motion = frame_df["motion"]
+        frame_df["motion_roll3_mean"] = motion.rolling(3, min_periods=1).mean()
+        frame_df["motion_roll3_std"] = motion.rolling(3, min_periods=1).std(ddof=0).fillna(0.0)
+        frame_df["motion_roll7_mean"] = motion.rolling(7, min_periods=1).mean()
+        frame_df["motion_roll7_std"] = motion.rolling(7, min_periods=1).std(ddof=0).fillna(0.0)
+        frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
+        frame_df["duration"] = duration
+
+        visual_embeddings = extract_visual_embeddings(
+            [cv2.cvtColor(frame, cv2.COLOR_RGB2BGR) for frame in rgb_frames],
+            visual_backbone,
+        )
+        frame_df[EMBEDDING_COLUMN] = [
+            visual_embeddings[index].copy()
+            for index in range(frame_df.shape[0])
+        ]
+        cos_prev1 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        cos_prev3 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        cos_prev7 = np.zeros(frame_df.shape[0], dtype=np.float32)
+        l2_delta = np.zeros(frame_df.shape[0], dtype=np.float32)
+        for lag, target in ((1, cos_prev1), (3, cos_prev3), (7, cos_prev7)):
+            if frame_df.shape[0] > lag:
+                previous = visual_embeddings[:-lag]
+                current = visual_embeddings[lag:]
+                dot = np.sum(previous * current, axis=1)
+                norms = np.linalg.norm(previous, axis=1) * np.linalg.norm(current, axis=1)
+                target[lag:] = np.divide(
+                    dot,
+                    norms,
+                    out=np.zeros_like(dot),
+                    where=norms > 1e-8,
+                )
+        if frame_df.shape[0] > 1:
+            previous = visual_embeddings[:-1]
+            current = visual_embeddings[1:]
+            l2_delta[1:] = np.linalg.norm(current - previous, axis=1)
+        frame_df["cos_t_prev1"] = cos_prev1
+        frame_df["cos_t_prev3"] = cos_prev3
+        frame_df["cos_t_prev7"] = cos_prev7
+        frame_df["l2_embedding_delta"] = l2_delta
+
+        behavioral = frame_features(rgb_frames)
+        behavioral_frame = pd.DataFrame(behavioral)
+        for column in behavioral_frame.columns:
+            frame_df[column] = behavioral_frame[column].to_numpy(dtype=np.float32)
+    except Exception as exc:
+        return None, None, "%s: %s" % (record.get("id", "?"), exc)
     frame_df.insert(0, "video_id", str(record["id"]))
     frame_df.insert(1, "person", str(record.get("person", "")))
     frame_df["label"] = [
@@ -547,19 +647,28 @@ def _process_record(record, videos_dir, delete_video, visual_backbone):
         for second in frame_df["second"]
     ]
 
-    if delete_video:
-        try:
-            os.remove(local_path)
-        except OSError:
-            pass
-    return frame_df, None
+    for column in frame_df.columns:
+        if column not in ("video_id", "person", "visual_embedding"):
+            try:
+                frame_df[column] = frame_df[column].astype(np.float32)
+            except (TypeError, ValueError):
+                pass
+    return (
+        frame_df,
+        (
+            screen_frames,
+            bool(record.get("segments")),
+            str(record.get("person", "")),
+        ),
+        None,
+    )
 
 
 def build_features_cache(
     metadata_path="train.json",
     videos_dir="videos",
     cache_path="features_cache.pkl",
-    limit=800,
+    limit=None,
     seed=42,
     workers=8,
     delete_videos=False,
@@ -570,11 +679,16 @@ def build_features_cache(
     with open(metadata_path, "r") as handle:
         records = json.load(handle)
 
-    n_pos = limit // 2 + (limit % 2)
-    n_neg = limit // 2
-    selected = select_balanced_records(
-        records, n_pos, n_neg, seed=seed, max_duration=max_duration
-    )
+    if limit is None:
+        selected = records
+        n_pos = len([record for record in records if record.get("segments")])
+        n_neg = len([record for record in records if not record.get("segments")])
+    else:
+        n_pos = limit // 2 + (limit % 2)
+        n_neg = limit // 2
+        selected = select_balanced_records(
+            records, n_pos, n_neg, seed=seed, max_duration=max_duration
+        )
     print(
         "Selected %d videos (%d positive, %d negative)"
         % (len(selected), n_pos, n_neg)
@@ -621,28 +735,64 @@ def build_features_cache(
             executor.submit(
                 _process_record,
                 record,
-                videos_dir,
-                delete_videos,
                 visual_backbone,
             ): record
             for record in pending
         }
+        screen_items = {}
+        screen_cache_path = "screen_frames_cache.pkl"
+        if os.path.exists(screen_cache_path):
+            screen_items = pd.read_pickle(screen_cache_path)
         for future in as_completed(futures):
-            frame_df, error = future.result()
+            frame_df, screen_result, error = future.result()
             completed += 1
             if error:
                 errors.append(error)
                 print("FAILED %s" % error)
             elif frame_df is not None and not frame_df.empty:
                 frames.append(frame_df)
+                if screen_result is not None:
+                    record_id = str(frame_df["video_id"].iloc[0])
+                    screen_items[record_id] = screen_result
 
-            if completed % 10 == 0 or completed == len(pending):
+            if completed % 500 == 0 or completed == len(pending):
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
                 merged.to_pickle(cache_path)
+                positives = []
+                negatives = []
+                used_people = set()
+                rng = random.Random(seed)
+                ids = list(screen_items.keys())
+                rng.shuffle(ids)
+                for record_id in ids:
+                    _, positive, person = screen_items[record_id]
+                    if person and person in used_people:
+                        continue
+                    used_people.add(person)
+                    if positive and len(positives) < 500:
+                        positives.append(record_id)
+                    elif not positive and len(negatives) < 500:
+                        negatives.append(record_id)
+                    if len(positives) >= 500 and len(negatives) >= 500:
+                        break
+                balanced_ids = set(positives + negatives)
+                pd.to_pickle(
+                    {
+                        record_id: screen_items[record_id]
+                        for record_id in balanced_ids
+                    },
+                    screen_cache_path,
+                )
                 elapsed = time.time() - start_time
                 print(
-                    "Processed %d/%d (%.1fs, %d rows)"
-                    % (completed, len(pending), elapsed, len(merged))
+                    "Checkpoint %d/%d (%.1fs, %d rows, %d videos)"
+                    % (
+                        completed,
+                        len(pending),
+                        elapsed,
+                        len(merged),
+                        len(set(str(v) for v in merged["video_id"].unique())) if not merged.empty else 0,
+                    )
                 )
 
     merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -667,7 +817,7 @@ def parse_args(argv=None):
     parser.add_argument("--metadata", default="train.json")
     parser.add_argument("--videos-dir", default="videos")
     parser.add_argument("--cache", default="features_cache.pkl")
-    parser.add_argument("--limit", type=int, default=800)
+    parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--delete-videos", action="store_true")

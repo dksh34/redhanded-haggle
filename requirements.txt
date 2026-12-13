@@ -10,6 +10,7 @@ joblib==1.6.0
 av==16.0.1
 numba==0.63.1
 pytest==9.0.2
+catboost==1.2.8
 opencv-python-headless==5.1.0.95
 requests==2.34.2
 pillow==13.0.0
