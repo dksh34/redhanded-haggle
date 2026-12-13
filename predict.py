@@ -1,8 +1,4 @@
-"""Standalone inference for RedHandedNet.
-
-The checkpoint is loaded once at import time.  The backbone is instantiated
-with ``pretrained=False`` so grading never needs Hugging Face or the internet.
-"""
+"""Offline prediction for the RedHanded LightGBM pipeline."""
 
 import argparse
 import json
@@ -10,91 +6,91 @@ import os
 import sys
 import time
 
+import joblib
 import numpy as np
-import torch
 
-from data import (
-    NORM_MEAN,
-    NORM_STD,
-    decode_video_frames,
+from extract_features import (
+    EMBEDDING_COLUMN,
+    FEATURE_COLS,
+    VISUAL_COLS,
+    build_visual_backbone,
     download_video,
-    mask_to_segments,
-    smooth_probabilities,
+    extract_video_features,
+    probabilities_to_segments,
     video_path_for,
-)
-from model import (
-    EMBED_DIM,
-    GRU_HIDDEN,
-    IMG_SIZE,
-    SMOOTH_WINDOW,
-    RedHandedNet,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CHECKPOINT_PATH = os.path.join(BASE_DIR, "redhanded_net.pt")
-torch.set_num_threads(min(8, os.cpu_count() or 1))
+CHECKPOINT_PATH = os.path.join(BASE_DIR, "model.joblib")
 
 
-def _load_checkpoint(path):
+def _load_bundle(path):
     if not os.path.exists(path):
         return None
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    config = checkpoint.get("config", {})
-    model = RedHandedNet(
-        pretrained=False,
-        embed_dim=int(config.get("embed_dim", EMBED_DIM)),
-        gru_hidden=int(config.get("gru_hidden", GRU_HIDDEN)),
-        dropout=0.2,
-    )
-    model.load_state_dict(checkpoint["state_dict"])
-    model.eval()
-    return {"model": model, "config": config, "checkpoint": checkpoint}
+    bundle = joblib.load(path)
+    backbone = build_visual_backbone(pretrained=False)
+    state_dict = bundle.get("backbone_state_dict")
+    if state_dict is not None:
+        backbone.load_state_dict(state_dict, strict=True)
+    backbone.eval()
+    bundle["_backbone"] = backbone
+    return bundle
 
 
-_MODEL_BUNDLE = _load_checkpoint(CHECKPOINT_PATH)
+_BUNDLE = _load_bundle(CHECKPOINT_PATH)
+
+
+def _feature_matrix(frame, bundle):
+    base_cols = bundle["base_feature_cols"]
+    base = frame[[column for column in base_cols if column in frame.columns]]
+    missing = [column for column in base_cols if column not in base.columns]
+    if missing:
+        raise RuntimeError("Feature mismatch at inference: %s" % missing)
+    base_values = base.to_numpy(dtype=np.float32)
+
+    pca = bundle.get("pca")
+    if pca is not None:
+        if EMBEDDING_COLUMN not in frame.columns:
+            embeddings = np.zeros(
+                (len(frame), int(bundle["visual_embedding_dim"])),
+                dtype=np.float32,
+            )
+        else:
+            embeddings = np.asarray(
+                [
+                    np.asarray(value, dtype=np.float32).reshape(-1)
+                    for value in frame[EMBEDDING_COLUMN].to_numpy()
+                ],
+                dtype=np.float32,
+            )
+        visual = pca.transform(embeddings)
+        return np.concatenate([base_values, visual], axis=1)
+    return base_values
 
 
 def predict(video_path, duration=None):
     """Return slacking segments as [start, end] pairs, or [] if none."""
-    if _MODEL_BUNDLE is None:
+    if _BUNDLE is None:
         raise RuntimeError(
-            "redhanded_net.pt not found. Train or copy the checkpoint first."
+            "model.joblib not found. Train or copy the checkpoint first."
         )
 
-    config = _MODEL_BUNDLE["config"]
-    model = _MODEL_BUNDLE["model"]
-
-    frames, actual_duration = decode_video_frames(
+    frame, effective_duration = extract_video_features(
         video_path,
         duration=duration,
-        img_size=int(config.get("img_size", IMG_SIZE)),
+        visual_backbone=_BUNDLE["_backbone"],
     )
-    if duration is not None and float(duration) > 0:
-        effective_duration = float(duration)
-    else:
-        effective_duration = float(actual_duration)
-
-    tensor = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
-    mean = torch.tensor(NORM_MEAN, dtype=torch.float32).view(3, 1, 1)
-    std = torch.tensor(NORM_STD, dtype=torch.float32).view(3, 1, 1)
-    tensor = (tensor - mean) / std
-    tensor = tensor.unsqueeze(0)
-    steps = tensor.shape[1]
-    mask = torch.ones(1, steps)
-    duration_tensor = torch.tensor([effective_duration], dtype=torch.float32)
-
-    with torch.no_grad():
-        logits = model(tensor, mask, duration_tensor)
-        probabilities = torch.sigmoid(logits)[0].cpu().numpy().astype(np.float64)
-
-    smoothed = smooth_probabilities(
-        probabilities, window=int(config.get("smooth_window", SMOOTH_WINDOW))
-    )
-    return mask_to_segments(
-        smoothed >= float(config["threshold"]),
-        effective_duration,
-        merge_gap=int(config.get("merge_gap", 2)),
-        min_len=int(config.get("min_len", 1)),
+    if frame.empty:
+        return []
+    features = _feature_matrix(frame, _BUNDLE)
+    probabilities = _BUNDLE["model"].predict_proba(features)[:, 1]
+    return probabilities_to_segments(
+        probabilities,
+        threshold=float(_BUNDLE["threshold"]),
+        min_len=int(_BUNDLE["min_len"]),
+        duration=effective_duration,
+        window=int(_BUNDLE.get("smoothing_window", 3)),
+        merge_gap=int(_BUNDLE.get("merge_gap", 0)),
     )
 
 
@@ -124,7 +120,7 @@ def predict_records(records, videos_dir=None, limit=None):
     if videos_dir is None:
         videos_dir = os.path.join(BASE_DIR, "videos")
     if limit:
-        records = records[: int(limit)]
+        records = records[:int(limit)]
 
     results = []
     for index, record in enumerate(records):
@@ -138,14 +134,14 @@ def predict_records(records, videos_dir=None, limit=None):
                 if not url:
                     raise ValueError("record has neither video_path nor video_url")
                 local_path = video_path_for(
-                    {"id": video_id, "video_url": url}, videos_dir
+                    {"id": video_id, "video_url": url},
+                    videos_dir,
                 )
                 download_video(url, local_path)
             segments = predict(local_path, duration=duration)
         except Exception as exc:
             segments = []
             error = str(exc)
-
         item = {
             "id": record.get("id", video_id),
             "segments": segments,
@@ -185,11 +181,12 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     started = time.time()
-    is_json = args.input.lower().endswith(".json")
-    if is_json:
+    if args.input.lower().endswith(".json"):
         records = _load_json_input(args.input)
         payload = predict_records(
-            records, videos_dir=args.videos_dir, limit=args.limit
+            records,
+            videos_dir=args.videos_dir,
+            limit=args.limit,
         )
     else:
         segments = predict(args.input, duration=args.duration)
