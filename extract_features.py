@@ -498,6 +498,45 @@ def _safe_duration(record):
         return 0.0
 
 
+def _select_screen_records(records, n_pos=500, n_neg=500, seed=42):
+    rng = random.Random(seed)
+    positives = [record for record in records if record.get("segments")]
+    negatives = [record for record in records if not record.get("segments")]
+    rng.shuffle(positives)
+    rng.shuffle(negatives)
+
+    selected = []
+    selected_ids = set()
+    used_people = set()
+    for candidates, target in ((positives, n_pos), (negatives, n_neg)):
+        for record in candidates:
+            person = str(record.get("person", "") or "")
+            if person and person in used_people:
+                continue
+            selected.append(record)
+            selected_ids.add(str(record["id"]))
+            if person:
+                used_people.add(person)
+            if sum(
+                bool(item.get("segments")) == bool(record.get("segments"))
+                for item in selected
+            ) >= target:
+                break
+
+    for candidates, target in ((positives, n_pos), (negatives, n_neg)):
+        current = sum(bool(item.get("segments")) for item in selected) if candidates is positives else sum(not bool(item.get("segments")) for item in selected)
+        for record in candidates:
+            if current >= target:
+                break
+            record_id = str(record["id"])
+            if record_id in selected_ids:
+                continue
+            selected.append(record)
+            selected_ids.add(record_id)
+            current += 1
+    return selected
+
+
 def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
     """Deterministically select balanced positive/negative records."""
     if max_duration is not None:
@@ -529,7 +568,7 @@ def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
     return selected
 
 
-def _process_record(record, screen_size=96):
+def _process_record(record, collect_screen=False, screen_size=96):
     """Stream one record in memory and extract all engine features."""
     duration = _safe_duration(record)
     try:
@@ -546,10 +585,12 @@ def _process_record(record, screen_size=96):
         frame_rows = []
         previous_gray = None
         previous_bgr = None
-        screen_frames = np.zeros(
-            (rgb_frames.shape[0], screen_size, screen_size, 6),
-            dtype=np.uint8,
-        )
+        screen_frames = None
+        if collect_screen:
+            screen_frames = np.zeros(
+                (rgb_frames.shape[0], screen_size, screen_size, 6),
+                dtype=np.uint8,
+            )
         for index, rgb in enumerate(rgb_frames):
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -572,24 +613,24 @@ def _process_record(record, screen_size=96):
                 }
             )
             previous_gray = gray
-            small_rgb = cv2.resize(
-                rgb,
-                (screen_size, screen_size),
-                interpolation=cv2.INTER_AREA,
-            )
-            if previous_bgr is None:
-                difference = np.zeros((screen_size, screen_size, 3), dtype=np.uint8)
-            else:
-                difference = cv2.absdiff(
-                    cv2.resize(
-                        cv2.cvtColor(previous_bgr, cv2.COLOR_BGR2RGB),
+            if collect_screen:
+                small_rgb = cv2.resize(
+                    rgb,
+                    (screen_size, screen_size),
+                    interpolation=cv2.INTER_AREA,
+                )
+                if previous_bgr is None:
+                    difference = np.zeros((screen_size, screen_size, 3), dtype=np.uint8)
+                else:
+                    previous_rgb = cv2.cvtColor(previous_bgr, cv2.COLOR_BGR2RGB)
+                    previous_small = cv2.resize(
+                        previous_rgb,
                         (screen_size, screen_size),
                         interpolation=cv2.INTER_AREA,
-                    ),
-                    small_rgb,
-                )
-            screen_frames[index, :, :, :3] = small_rgb
-            screen_frames[index, :, :, 3:] = difference
+                    )
+                    difference = cv2.absdiff(previous_small, small_rgb)
+                screen_frames[index, :, :, :3] = small_rgb
+                screen_frames[index, :, :, 3:] = difference
             previous_bgr = bgr
 
         frame_df = pd.DataFrame(frame_rows)
@@ -623,9 +664,13 @@ def _process_record(record, screen_size=96):
     return (
         frame_df,
         (
-            screen_frames,
-            bool(record.get("segments")),
-            str(record.get("person", "")),
+            (
+                screen_frames,
+                bool(record.get("segments")),
+                str(record.get("person", "")),
+            )
+            if collect_screen
+            else None
         ),
         None,
     )
@@ -694,19 +739,29 @@ def build_features_cache(
     errors = []
     completed = 0
     start_time = time.time()
+    screen_cache_path = "screen_frames_cache.pkl"
+    screen_items = {}
+    if os.path.exists(screen_cache_path):
+        screen_items = pd.read_pickle(screen_cache_path)
+    screen_records = _select_screen_records(selected, n_pos=500, n_neg=500, seed=seed)
+    screen_record_ids = set(str(record["id"]) for record in screen_records)
+    pending_by_id = {str(record["id"]): record for record in pending}
+    for record in screen_records:
+        record_id = str(record["id"])
+        if record_id not in screen_items and record_id not in pending_by_id:
+            pending_by_id[record_id] = record
+    pending = list(pending_by_id.values())
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(
                 _process_record,
                 record,
+                str(record["id"]) in screen_record_ids
+                and str(record["id"]) not in screen_items,
             ): record
             for record in pending
         }
-        screen_items = {}
-        screen_cache_path = "screen_frames_cache.pkl"
-        if os.path.exists(screen_cache_path):
-            screen_items = pd.read_pickle(screen_cache_path)
         for future in as_completed(futures):
             frame_df, screen_result, error = future.result()
             completed += 1
@@ -714,36 +769,20 @@ def build_features_cache(
                 errors.append(error)
                 print("FAILED %s" % error)
             elif frame_df is not None and not frame_df.empty:
-                frames.append(frame_df)
+                record_id = str(frame_df["video_id"].iloc[0])
+                if record_id not in processed:
+                    frames.append(frame_df)
                 if screen_result is not None:
-                    record_id = str(frame_df["video_id"].iloc[0])
                     screen_items[record_id] = screen_result
 
             if completed % 500 == 0 or completed == len(pending):
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
                 merged.to_pickle(cache_path)
-                positives = []
-                negatives = []
-                used_people = set()
-                rng = random.Random(seed)
-                ids = list(screen_items.keys())
-                rng.shuffle(ids)
-                for record_id in ids:
-                    _, positive, person = screen_items[record_id]
-                    if person and person in used_people:
-                        continue
-                    used_people.add(person)
-                    if positive and len(positives) < 500:
-                        positives.append(record_id)
-                    elif not positive and len(negatives) < 500:
-                        negatives.append(record_id)
-                    if len(positives) >= 500 and len(negatives) >= 500:
-                        break
-                balanced_ids = set(positives + negatives)
                 pd.to_pickle(
                     {
                         record_id: screen_items[record_id]
-                        for record_id in balanced_ids
+                        for record_id in screen_record_ids
+                        if record_id in screen_items
                     },
                     screen_cache_path,
                 )
@@ -761,26 +800,9 @@ def build_features_cache(
 
     merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     merged.to_pickle(cache_path)
-    screen_items = locals().get("screen_items", {})
-    positives = []
-    negatives = []
-    used_people = set()
-    rng = random.Random(seed)
-    screen_ids = list(screen_items.keys())
-    rng.shuffle(screen_ids)
-    for record_id in screen_ids:
-        _, positive, person = screen_items[record_id]
-        person_key = person if person else "id:" + record_id
-        if person_key in used_people:
-            continue
-        used_people.add(person_key)
-        if positive and len(positives) < 500:
-            positives.append(record_id)
-        elif not positive and len(negatives) < 500:
-            negatives.append(record_id)
-        if len(positives) >= 500 and len(negatives) >= 500:
-            break
-    balanced_ids = set(positives + negatives)
+    balanced_ids = {
+        record_id for record_id in screen_record_ids if record_id in screen_items
+    }
     pd.to_pickle(
         {
             record_id: screen_items[record_id]
@@ -788,9 +810,12 @@ def build_features_cache(
         },
         "screen_frames_cache.pkl",
     )
+    screen_positive_count = sum(
+        bool(screen_items[record_id][1]) for record_id in balanced_ids
+    )
     print(
         "Balanced screen cache: %d positive, %d negative"
-        % (len(positives), len(negatives))
+        % (screen_positive_count, len(balanced_ids) - screen_positive_count)
     )
     final_ids = set(str(v) for v in merged["video_id"].unique()) if not merged.empty else set()
     print(
