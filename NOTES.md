@@ -111,3 +111,48 @@ Reproduce the final run with:
     python extract_features.py --limit 250 --max-duration 60 --workers 12 --delete-videos
     python train.py --max-duration 60
     python predict.py videos/example.mp4
+
+## Review audit and hardening
+
+A review sub-agent audited the committed pipeline after the final run. The
+model itself was unchanged, but the following robustness fixes were applied:
+
+- `predict.py` now takes the smoothing window from the model bundle instead of
+  silently relying on the global constant, so train/serve parity is preserved.
+- The bundle records `feature_version`, and `predict.py` refuses a mismatched
+  feature definition.
+- Temporal IoU now merges overlapping intervals before intersection, so
+  overlapping ground-truth segments cannot double-count overlap.
+- Training now rejects validation splits with no positive seconds or with only
+  one class, and rejects caches whose per-video seconds are not contiguous.
+- Feature-cache resume drops cached videos that are outside the current
+  selection instead of silently training on a union of old and new samples.
+- Downloads check `Content-Length`, clean partial files, and retry; decoding
+  aborts a video if too many frame reads fail; `cap.release()` is in `finally`.
+- The single-video CLI accepts `--duration`, batch failures are summarized on
+  stderr, and the default video directory is resolved from the repo root.
+- Requirements are pinned to the tested Python 3.14 environment, and
+  `run_manifest.json` records the 250 selected IDs, split summary, model
+  configuration, package versions, and feature version.
+
+Validation was recomputed after the IoU change: F1 0.5912, precision 0.6080,
+recall 0.5753, positive-video temporal IoU 0.3527, all-video IoU 0.5745. No
+overlapping ground-truth segments exist in the cache, so the metric did not
+move.
+
+Remaining risks that were not removed:
+
+- Training videos were capped at 60 seconds while test videos can exceed 1,400
+  seconds. LightGBM routes longer durations to its highest duration bin; the
+  relative-position feature still generalizes, but retraining on longer videos
+  is the best next improvement.
+- Model hyperparameters and the threshold/min-length rule were both selected on
+  the same 26-person validation split. The reported numbers are therefore
+  optimistic; nested grouped cross-validation is the correct next step.
+- One `CAP_PROP_POS_MSEC` seek per second is expensive for very long videos, and
+  batch prediction is sequential. A sequential-decode sampler and parallel
+  batch workers would speed up the 1,555-video test run.
+- No `test.json` was present in the repository, so the actual 1,555-video batch
+  was not executed; only the video-path and JSON-batch code paths were tested.
+- Predictions are on a one-second grid with a 3-second smoother, so short
+  events and exact boundaries remain coarse.

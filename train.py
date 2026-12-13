@@ -20,6 +20,7 @@ from sklearn.model_selection import GroupShuffleSplit
 
 from extract_features import (
     FEATURE_COLS,
+    FEATURE_VERSION,
     SMOOTH_WINDOW,
     filter_short_runs,
     mask_to_segments,
@@ -53,6 +54,14 @@ def load_training_frame(cache_path):
     if not finite_rows.all():
         print("Dropping %d rows with non-finite features" % int((~finite_rows).sum()))
         frame = frame.loc[finite_rows].reset_index(drop=True)
+
+    for video_id, group in frame.groupby("video_id", sort=False):
+        seconds = group["second"].to_numpy(dtype=int)
+        if len(seconds) == 0 or not np.array_equal(seconds, np.arange(len(seconds))):
+            raise ValueError(
+                "Video %s has non-contiguous seconds; rebuild the feature cache"
+                % video_id
+            )
     return frame
 
 
@@ -76,7 +85,7 @@ def load_ground_truth(metadata_path):
 
 
 def split_by_person(frame, test_size=0.2, seed=42):
-    """Group split by person, returning row indices and summary stats."""
+    """Group split by person, returning positional row indices."""
     splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
     train_idx, val_idx = next(
         splitter.split(frame, groups=frame["person"].astype(str))
@@ -110,7 +119,15 @@ def make_model(
     )
 
 
-def evaluate_thresholds(frame, val_idx, model, thresholds, min_lens, ground_truth=None):
+def evaluate_thresholds(
+    frame,
+    val_idx,
+    model,
+    thresholds,
+    min_lens,
+    ground_truth=None,
+    smoothing_window=SMOOTH_WINDOW,
+):
     """Evaluate frame F1 and temporal IoU for a grid of post-processing rules.
 
     F1 treats every second as a sample.  temporal_iou_positive averages IoU over
@@ -118,18 +135,17 @@ def evaluate_thresholds(frame, val_idx, model, thresholds, min_lens, ground_trut
     ground truth are scored with the usual empty/empty = 1 convention in the
     overall IoU column.
     """
-    val_frame = frame.loc[val_idx].copy()
+    val_frame = frame.iloc[val_idx].copy()
     feature_matrix = val_frame[FEATURE_COLS].to_numpy(dtype=float)
     probabilities = model.predict_proba(feature_matrix)[:, 1]
     val_frame["probability"] = probabilities
-    val_frame["smoothed"] = np.nan
 
     videos = []
     for video_id, group in val_frame.groupby("video_id", sort=False):
         group = group.sort_values("second")
-        positions = group.index
-        smoothed = smooth_probabilities(group["probability"].to_numpy())
-        val_frame.loc[positions, "smoothed"] = smoothed
+        smoothed = smooth_probabilities(
+            group["probability"].to_numpy(), window=smoothing_window
+        )
         videos.append(
             {
                 "video_id": video_id,
@@ -217,10 +233,12 @@ def format_notes(
     summary,
     args,
     elapsed,
+    thresholds,
+    min_lens,
 ):
     """Build the Markdown block appended to NOTES.md."""
-    train_frame = frame.loc[train_idx]
-    val_frame = frame.loc[val_idx]
+    train_frame = frame.iloc[train_idx]
+    val_frame = frame.iloc[val_idx]
     train_videos = train_frame["video_id"].nunique()
     val_videos = val_frame["video_id"].nunique()
     train_people = train_frame["person"].nunique()
@@ -248,7 +266,10 @@ def format_notes(
         )
     )
     lines.append("- Smoothing window: %d seconds (centered)" % SMOOTH_WINDOW)
-    lines.append("- Search grid: thresholds %s, min segment lengths %s seconds" % (list(DEFAULT_THRESHOLDS), DEFAULT_MIN_LENS))
+    lines.append(
+        "- Search grid: thresholds %s, min segment lengths %s seconds"
+        % (list(thresholds), list(min_lens))
+    )
     lines.append("- Runtime: %.1f seconds" % elapsed)
     lines.append("")
     lines.append("### Top post-processing configurations")
@@ -347,8 +368,8 @@ def main(argv=None):
     print("Loaded %d rows from %s" % (len(frame), args.cache))
 
     train_idx, val_idx = split_by_person(frame, args.test_size, args.seed)
-    train_frame = frame.loc[train_idx]
-    val_frame = frame.loc[val_idx]
+    train_frame = frame.iloc[train_idx]
+    val_frame = frame.iloc[val_idx]
     print(
         "Train: %d rows / %d videos / %d people"
         % (len(train_frame), train_frame["video_id"].nunique(), train_frame["person"].nunique())
@@ -360,6 +381,10 @@ def main(argv=None):
 
     if train_frame["label"].nunique() < 2:
         raise ValueError("Training split needs both positive and negative seconds")
+    if val_frame["label"].nunique() < 2:
+        raise ValueError("Validation split needs both positive and negative seconds")
+    if int(val_frame["label"].sum()) == 0:
+        raise ValueError("Validation split has no positive seconds; choose another seed")
 
     model = make_model(
         seed=args.seed,
@@ -382,6 +407,7 @@ def main(argv=None):
         DEFAULT_THRESHOLDS,
         DEFAULT_MIN_LENS,
         ground_truth=ground_truth,
+        smoothing_window=SMOOTH_WINDOW,
     )
     print(
         "Selected threshold=%.2f min_len=%d F1=%.4f tIoU_pos=%.4f"
@@ -399,6 +425,7 @@ def main(argv=None):
         "threshold": float(selected["threshold"]),
         "min_len": int(selected["min_len"]),
         "smoothing_window": SMOOTH_WINDOW,
+        "feature_version": FEATURE_VERSION,
         "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     joblib.dump(bundle, args.model_out)
@@ -406,7 +433,16 @@ def main(argv=None):
 
     elapsed = time.time() - start_time
     notes_block = format_notes(
-        frame, train_idx, val_idx, model, selected, summary, args, elapsed
+        frame,
+        train_idx,
+        val_idx,
+        model,
+        selected,
+        summary,
+        args,
+        elapsed,
+        DEFAULT_THRESHOLDS,
+        DEFAULT_MIN_LENS,
     )
     with open(args.notes, "a") as handle:
         handle.write(notes_block)
