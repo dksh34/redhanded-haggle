@@ -12,3 +12,5 @@ __pycache__/
 
 # The standalone checkpoint must stay tracked for offline grading.
 !redhanded_net.pt
+*.pkl
+*.parquet
