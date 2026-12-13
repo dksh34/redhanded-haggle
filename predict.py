@@ -11,10 +11,13 @@ inference do not pay the model-loading cost.
 import argparse
 import json
 import os
+import sys
 
 import joblib
 
 from extract_features import (
+    FEATURE_VERSION,
+    SMOOTH_WINDOW,
     download_video,
     extract_video_features,
     probabilities_to_segments,
@@ -28,7 +31,14 @@ MODEL_PATH = os.path.join(BASE_DIR, "model.joblib")
 def _load_bundle(path):
     if not os.path.exists(path):
         return None
-    return joblib.load(path)
+    bundle = joblib.load(path)
+    version = bundle.get("feature_version")
+    if version is not None and int(version) != FEATURE_VERSION:
+        raise RuntimeError(
+            "model.joblib feature version %s does not match %s"
+            % (version, FEATURE_VERSION)
+        )
+    return bundle
 
 
 _MODEL_BUNDLE = _load_bundle(MODEL_PATH)
@@ -66,6 +76,7 @@ def predict(video_path, duration=None):
         threshold=_MODEL_BUNDLE["threshold"],
         min_len=_MODEL_BUNDLE["min_len"],
         duration=effective_duration,
+        window=_MODEL_BUNDLE.get("smoothing_window", SMOOTH_WINDOW),
     )
 
 
@@ -92,8 +103,10 @@ def _load_json_input(path):
     return records
 
 
-def predict_records(records, videos_dir="videos", limit=None):
+def predict_records(records, videos_dir=None, limit=None):
     """Predict a batch of metadata records containing video_path or video_url."""
+    if videos_dir is None:
+        videos_dir = os.path.join(BASE_DIR, "videos")
     if limit:
         records = records[: int(limit)]
 
@@ -126,6 +139,21 @@ def predict_records(records, videos_dir="videos", limit=None):
         if error:
             item["error"] = error
         results.append(item)
+
+    failures = [item for item in results if item.get("error")]
+    if failures:
+        print(
+            "WARNING: %d/%d predictions failed"
+            % (len(failures), len(results)),
+            file=sys.stderr,
+        )
+        for item in failures[:5]:
+            print(
+                "  %s: %s" % (item.get("id"), item.get("error")),
+                file=sys.stderr,
+            )
+        if len(failures) == len(results):
+            raise RuntimeError("All predictions failed")
     return results
 
 
@@ -133,8 +161,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Predict Caught Slacking segments")
     parser.add_argument("input", help="Video file or JSON metadata file")
     parser.add_argument("--output", default=None, help="Write JSON output here")
-    parser.add_argument("--videos-dir", default="videos")
+    parser.add_argument("--videos-dir", default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--duration", type=float, default=None)
     return parser.parse_args(argv)
 
 
@@ -149,8 +178,10 @@ def main(argv=None):
         )
         payload = results
     else:
-        segments = predict(args.input)
+        segments = predict(args.input, duration=args.duration)
         payload = {"video_path": args.input, "segments": segments}
+        if args.duration is not None:
+            payload["duration"] = args.duration
 
     text = json.dumps(payload, indent=2)
     if args.output:

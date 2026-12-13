@@ -6,12 +6,15 @@ videos/
 cache/
 *.parquet
 *.pkl
+*.part
+predictions*.json
 __pycache__/
 
-# Keep the source, the trained model, and the write-up tracked.
+# Keep the source, the trained model, the manifest, and the write-up tracked.
 !predict.py
 !train.py
 !extract_features.py
 !requirements.txt
 !NOTES.md
 !model.joblib
+!run_manifest.json

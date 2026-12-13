@@ -39,6 +39,7 @@ FEATURE_COLS = [
 FRAME_WIDTH = 160
 FRAME_HEIGHT = 90
 SMOOTH_WINDOW = 3
+FEATURE_VERSION = 1
 
 
 def video_extension(url):
@@ -61,7 +62,7 @@ def download_video(url, dest, timeout=120, retries=3):
     Failed partial downloads are removed and retried a few times, which makes
     the 1,555-video test batch tolerant of transient CDN/SSL errors.
     """
-    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+    if os.path.exists(dest) and os.path.getsize(dest) > 1024:
         return dest
 
     parent = os.path.dirname(dest)
@@ -77,10 +78,23 @@ def download_video(url, dest, timeout=120, retries=3):
                 url, stream=True, timeout=timeout, headers=headers
             ) as response:
                 response.raise_for_status()
+                expected = response.headers.get("Content-Length")
+                encoding = response.headers.get("Content-Encoding")
+                written = 0
                 with open(tmp, "wb") as handle:
                     for chunk in response.iter_content(chunk_size=1024 * 1024):
                         if chunk:
                             handle.write(chunk)
+                            written += len(chunk)
+                if (
+                    expected is not None
+                    and encoding is None
+                    and int(expected) > 0
+                    and written != int(expected)
+                ):
+                    raise IOError(
+                        "Incomplete download: %d of %s bytes" % (written, expected)
+                    )
             os.replace(tmp, dest)
             return dest
         except Exception as exc:
@@ -98,9 +112,9 @@ def download_video(url, dest, timeout=120, retries=3):
 def _read_frame_at(cap, second, duration, fps):
     """Seek to the middle of a one-second bucket and read a frame."""
     t = min(second + 0.5, max(duration - 0.05, 0.0))
-    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+    seek_ok = cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
     ok, frame = cap.read()
-    if (not ok or frame is None) and fps > 0:
+    if (not seek_ok or not ok or frame is None) and fps > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
         ok, frame = cap.read()
     if not ok:
@@ -125,95 +139,104 @@ def extract_video_features(video_path, duration=None):
     if not cap.isOpened():
         raise RuntimeError("Could not open video: %s" % video_path)
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-    actual_duration = 0.0
-    if fps and fps > 0 and frame_count and frame_count > 0:
-        actual_duration = float(frame_count) / float(fps)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        actual_duration = 0.0
+        if fps and fps > 0 and frame_count and frame_count > 0:
+            actual_duration = float(frame_count) / float(fps)
 
-    if duration is None or float(duration) <= 0:
-        duration = actual_duration
-    if duration is None or float(duration) <= 0:
-        cap.release()
-        raise RuntimeError("Unknown duration for video: %s" % video_path)
+        if duration is None or float(duration) <= 0:
+            duration = actual_duration
+        if duration is None or float(duration) <= 0:
+            raise RuntimeError("Unknown duration for video: %s" % video_path)
 
-    duration = float(duration)
-    n_seconds = int(math.ceil(duration - 1e-9))
-    n_seconds = max(1, n_seconds)
+        duration = float(duration)
+        n_seconds = int(math.ceil(duration - 1e-9))
+        n_seconds = max(1, n_seconds)
 
-    rows = []
-    previous_gray = None
-    previous_saturation = 0.0
-    previous_brightness = 0.0
-    previous_edges = 0.0
+        rows = []
+        previous_gray = None
+        previous_saturation = 0.0
+        previous_brightness = 0.0
+        previous_edges = 0.0
+        failed_reads = 0
 
-    for second in range(n_seconds):
-        frame = _read_frame_at(cap, second, duration, fps)
+        for second in range(n_seconds):
+            frame = _read_frame_at(cap, second, duration, fps)
 
-        if frame is not None:
-            frame = cv2.resize(
-                frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA
-            )
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            saturation = hsv[:, :, 1]
-            edges = cv2.Canny(gray, 100, 200)
-            brightness_mean = float(gray.mean()) / 255.0
-            brightness_std = float(gray.std()) / 255.0
-            saturation_mean = float(saturation.mean()) / 255.0
-            saturation_std = float(saturation.std()) / 255.0
-            edge_density = float((edges > 0).mean())
-        else:
-            # Reuse the last good frame when a seek fails near the end.
-            if previous_gray is not None:
-                gray = previous_gray.copy()
+            if frame is not None:
+                frame = cv2.resize(
+                    frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA
+                )
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+                saturation = hsv[:, :, 1]
+                edges = cv2.Canny(gray, 100, 200)
+                brightness_mean = float(gray.mean()) / 255.0
+                brightness_std = float(gray.std()) / 255.0
+                saturation_mean = float(saturation.mean()) / 255.0
+                saturation_std = float(saturation.std()) / 255.0
+                edge_density = float((edges > 0).mean())
             else:
-                gray = np.zeros((FRAME_HEIGHT, FRAME_WIDTH), dtype=np.uint8)
-            brightness_mean = previous_brightness
-            brightness_std = 0.0
-            saturation_mean = previous_saturation
-            saturation_std = 0.0
-            edge_density = previous_edges
+                failed_reads += 1
+                # Reuse the last good frame for a small number of failures.
+                if previous_gray is not None:
+                    gray = previous_gray.copy()
+                else:
+                    gray = np.zeros((FRAME_HEIGHT, FRAME_WIDTH), dtype=np.uint8)
+                brightness_mean = previous_brightness
+                brightness_std = 0.0
+                saturation_mean = previous_saturation
+                saturation_std = 0.0
+                edge_density = previous_edges
 
-        if previous_gray is None:
-            motion = 0.0
-        else:
-            motion = float(np.mean(cv2.absdiff(gray, previous_gray))) / 255.0
+            if previous_gray is None:
+                motion = 0.0
+            else:
+                motion = float(np.mean(cv2.absdiff(gray, previous_gray))) / 255.0
 
-        rows.append(
-            {
-                "second": second,
-                "brightness_mean": brightness_mean,
-                "brightness_std": brightness_std,
-                "motion": motion,
-                "edge_density": edge_density,
-                "saturation_mean": saturation_mean,
-                "saturation_std": saturation_std,
-            }
+            rows.append(
+                {
+                    "second": second,
+                    "brightness_mean": brightness_mean,
+                    "brightness_std": brightness_std,
+                    "motion": motion,
+                    "edge_density": edge_density,
+                    "saturation_mean": saturation_mean,
+                    "saturation_std": saturation_std,
+                }
+            )
+
+            previous_gray = gray
+            previous_brightness = brightness_mean
+            previous_saturation = saturation_mean
+            previous_edges = edge_density
+
+        max_failures = max(2, n_seconds // 3)
+        if failed_reads > max_failures:
+            raise RuntimeError(
+                "Too many failed frame reads (%d/%d) for %s"
+                % (failed_reads, n_seconds, video_path)
+            )
+
+        frame_df = pd.DataFrame(rows)
+        motion = frame_df["motion"]
+
+        frame_df["motion_roll3_mean"] = motion.rolling(3, min_periods=1).mean()
+        frame_df["motion_roll3_std"] = (
+            motion.rolling(3, min_periods=1).std(ddof=0).fillna(0.0)
         )
-
-        previous_gray = gray
-        previous_brightness = brightness_mean
-        previous_saturation = saturation_mean
-        previous_edges = edge_density
-
-    cap.release()
-    frame_df = pd.DataFrame(rows)
-    motion = frame_df["motion"]
-
-    frame_df["motion_roll3_mean"] = motion.rolling(3, min_periods=1).mean()
-    frame_df["motion_roll3_std"] = (
-        motion.rolling(3, min_periods=1).std(ddof=0).fillna(0.0)
-    )
-    frame_df["motion_roll7_mean"] = motion.rolling(7, min_periods=1).mean()
-    frame_df["motion_roll7_std"] = (
-        motion.rolling(7, min_periods=1).std(ddof=0).fillna(0.0)
-    )
-    frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
-    frame_df["duration"] = duration
-    frame_df = frame_df[["second"] + FEATURE_COLS]
-    return frame_df, duration
-
+        frame_df["motion_roll7_mean"] = motion.rolling(7, min_periods=1).mean()
+        frame_df["motion_roll7_std"] = (
+            motion.rolling(7, min_periods=1).std(ddof=0).fillna(0.0)
+        )
+        frame_df["rel_pos"] = frame_df["second"].astype(float) / duration
+        frame_df["duration"] = duration
+        frame_df = frame_df[["second"] + FEATURE_COLS]
+        return frame_df, duration
+    finally:
+        cap.release()
 
 def label_second(segments, second, duration):
     """1 when the [second, second+1) bucket overlaps a clamped segment."""
@@ -274,43 +297,86 @@ def mask_to_segments(mask, duration):
     return segments
 
 
-def probabilities_to_segments(probabilities, threshold, min_len, duration):
+def probabilities_to_segments(
+    probabilities, threshold, min_len, duration, window=SMOOTH_WINDOW
+):
     """Smooth, threshold, remove short runs, and merge to segments."""
-    smoothed = smooth_probabilities(probabilities)
+    smoothed = smooth_probabilities(probabilities, window=window)
     mask = smoothed >= float(threshold)
     mask = filter_short_runs(mask, int(min_len))
     return mask_to_segments(mask, duration)
 
 
+def _merge_intervals(segments):
+    """Merge overlapping intervals and discard empty ones."""
+    intervals = []
+    for start, end in segments:
+        start = float(start)
+        end = float(end)
+        if end > start:
+            intervals.append((start, end))
+    intervals.sort()
+    merged = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _total_length(intervals):
+    return sum(end - start for start, end in intervals)
+
+
 def segment_iou(predicted, truth):
-    """Temporal IoU for two lists of [start, end] pairs."""
+    """Temporal IoU for two lists of [start, end] pairs.
+
+    Intervals are merged before intersection so overlapping ground-truth
+    segments cannot double-count overlap.
+    """
+    predicted = _merge_intervals(predicted)
+    truth = _merge_intervals(truth)
     if not predicted and not truth:
         return 1.0
     if not predicted or not truth:
         return 0.0
 
-    def total_length(segments):
-        return sum(max(0.0, float(end) - float(start)) for start, end in segments)
-
+    i = 0
+    j = 0
     intersection = 0.0
-    for p_start, p_end in predicted:
-        for t_start, t_end in truth:
-            overlap = min(float(p_end), float(t_end)) - max(
-                float(p_start), float(t_start)
-            )
-            if overlap > 0:
-                intersection += overlap
-    union = total_length(predicted) + total_length(truth) - intersection
+    while i < len(predicted) and j < len(truth):
+        start = max(predicted[i][0], truth[j][0])
+        end = min(predicted[i][1], truth[j][1])
+        if end > start:
+            intersection += end - start
+        if predicted[i][1] < truth[j][1]:
+            i += 1
+        else:
+            j += 1
+
+    union = _total_length(predicted) + _total_length(truth) - intersection
     if union <= 0:
         return 1.0
     return intersection / union
+
+def _safe_duration(record):
+    """Return a numeric duration, treating missing/null values as zero."""
+    try:
+        value = record.get("duration")
+        if value is None:
+            return 0.0
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def select_balanced_records(records, n_pos, n_neg, seed=42, max_duration=None):
     """Deterministically select balanced positive/negative records."""
     if max_duration is not None:
         records = [
-            r for r in records if float(r.get("duration", 0.0)) <= float(max_duration)
+            r for r in records if _safe_duration(r) <= float(max_duration)
         ]
     positives = [r for r in records if r.get("segments")]
     negatives = [r for r in records if not r.get("segments")]
@@ -383,8 +449,19 @@ def build_features_cache(
     else:
         cached = pd.DataFrame()
 
+    selected_ids = set(str(record["id"]) for record in selected)
     processed = set()
     if not cached.empty:
+        cached_ids = set(str(v) for v in cached["video_id"].unique())
+        extra_ids = cached_ids - selected_ids
+        if extra_ids:
+            print(
+                "Dropping %d cached videos outside the current selection"
+                % len(extra_ids)
+            )
+            cached = cached[
+                cached["video_id"].astype(str).isin(selected_ids)
+            ].reset_index(drop=True)
         processed = set(str(v) for v in cached["video_id"].unique())
         print("Resuming from %s (%d videos cached)" % (cache_path, len(processed)))
 
@@ -421,9 +498,18 @@ def build_features_cache(
 
     merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     merged.to_pickle(cache_path)
-    print("Saved %d rows for %d videos to %s" % (len(merged), len(processed) + len(pending) - len(errors), cache_path))
+    final_ids = set(str(v) for v in merged["video_id"].unique()) if not merged.empty else set()
+    print(
+        "Saved %d rows for %d/%d selected videos to %s"
+        % (len(merged), len(final_ids), len(selected), cache_path)
+    )
     if errors:
         print("%d videos failed" % len(errors))
+    if len(final_ids) != len(selected):
+        print(
+            "WARNING: selected %d videos but only %d have features"
+            % (len(selected), len(final_ids))
+        )
     return merged
 
 
