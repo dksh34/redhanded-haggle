@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import requests
+import torch
 
 from engine.color_light import (
     CONTEXT_BASE,
@@ -62,18 +63,52 @@ def _context_columns():
     return columns
 
 
-FEATURE_COLS = BASE_FEATURE_COLS + _context_columns()
+INTERACTION_COLS = [
+    "motion_x_vibrant_ratio",
+    "center_border_x_sparsity",
+    "dark_minus_bright",
+    "burst_ratio_10_30",
+]
+
+
+def add_interactions(frame):
+    """Domain ratios and products that linear models cannot build alone."""
+    vibrant_ratio = frame["vibrant_fraction"].astype(np.float32) / (
+        frame["saturation_mean"].astype(np.float32) / 255.0 + 1e-3
+    )
+    frame["motion_x_vibrant_ratio"] = (
+        frame["motion"].astype(np.float32) * vibrant_ratio
+    )
+    frame["center_border_x_sparsity"] = (
+        frame["center_border_ratio"].astype(np.float32)
+        * frame["spatial_sparsity"].astype(np.float32)
+    )
+    frame["dark_minus_bright"] = frame["dark_ui_fraction"].astype(
+        np.float32
+    ) - frame["bright_screen_fraction"].astype(np.float32)
+    frame["burst_ratio_10_30"] = frame["burstiness_10s"].astype(np.float32) / (
+        frame["burstiness_30s"].astype(np.float32) + 1e-4
+    )
+    return frame
+
+
+FEATURE_COLS = BASE_FEATURE_COLS + _context_columns() + INTERACTION_COLS
 
 TEMPORAL_COLS = ["motion", "motion_roll3_mean", "motion_roll7_mean", "rel_pos"]
 
-FRAME_SIZE = 96
+FRAME_SIZE = 160
 SCREEN_SIZE = 48
+EMBED_MODEL = "mobilenetv3_small_050.lamb_in1k"
+EMBED_SIZE = 160
+EMBED_DIMS = 1024
+EMBED_DTYPE = np.float16
 DEFAULT_WORKERS = 6
 CHECKPOINT_EVERY = 100
 SCREEN_CHECKPOINT_EVERY = 500
 REQUEST_TIMEOUT = (10, 60)
 DEFAULT_TOTAL_VIDEOS = 1500
 DEFAULT_POSITIVES = 800
+DEFAULT_EXTRA_NEGATIVES = 1500
 SCREEN_BUDGET_MB = 400
 
 
@@ -258,16 +293,20 @@ def stack_matrix(tabular, neural_probabilities):
 
 
 def enrich_context(frame):
-    """Add the current context columns to a table built by an older cache."""
+    """Add the current context and interaction columns to an older cache."""
     missing = [name for name in FEATURE_COLS if name not in frame.columns]
     if not missing:
         return frame
-    rows = frame[BASE_FEATURE_COLS].to_dict("records")
-    add_temporal_context(rows)
-    for name in missing:
-        frame[name] = np.asarray(
-            [row[name] for row in rows], dtype=np.float32
-        )
+    context = [name for name in missing if name not in INTERACTION_COLS]
+    if context:
+        rows = frame[BASE_FEATURE_COLS].to_dict("records")
+        add_temporal_context(rows)
+        for name in context:
+            frame[name] = np.asarray(
+                [row[name] for row in rows], dtype=np.float32
+            )
+    if any(name in INTERACTION_COLS for name in missing):
+        add_interactions(frame)
     return frame
 
 
@@ -304,8 +343,89 @@ def screen_tensor(thumbs):
     return np.transpose(upscaled, (0, 3, 1, 2)).astype(np.float32)
 
 
-def video_features(rgb_frames, duration):
-    """Build the per-second feature table plus screen thumbnails."""
+def build_embedder(pretrained=True):
+    """MobileNetV3-Small body with no classifier head."""
+    import timm
+
+    model = timm.create_model(EMBED_MODEL, pretrained=pretrained, num_classes=0)
+    model.eval()
+    torch.set_num_threads(1)
+    return model
+
+
+_NORMALISATION = {}
+
+
+def _normalisation(model):
+    key = id(model)
+    if key in _NORMALISATION:
+        return _NORMALISATION[key]
+    mean = [0.485, 0.456, 0.406]
+    std = [0.229, 0.224, 0.225]
+    try:
+        import timm
+
+        config = timm.data.resolve_model_data_config(model)
+        mean = list(config["mean"])
+        std = list(config["std"])
+    except Exception:
+        pass
+    value = (
+        np.asarray(mean, dtype=np.float32).reshape(1, 3, 1, 1),
+        np.asarray(std, dtype=np.float32).reshape(1, 3, 1, 1),
+    )
+    _NORMALISATION[key] = value
+    return value
+
+
+def embed_frames(model, rgb_frames, batch_size=64):
+    """One visual embedding per second, computed in batches."""
+    if rgb_frames.shape[0] == 0:
+        return np.zeros((0, EMBED_DIMS), dtype=EMBED_DTYPE)
+    mean, std = _normalisation(model)
+    mean_tensor = torch.from_numpy(mean)
+    std_tensor = torch.from_numpy(std)
+    outputs = []
+    with torch.no_grad():
+        for start in range(0, rgb_frames.shape[0], batch_size):
+            chunk = np.asarray(
+                rgb_frames[start:start + batch_size], dtype=np.float32
+            ) / 255.0
+            tensor = torch.from_numpy(np.transpose(chunk, (0, 3, 1, 2)))
+            if tuple(tensor.shape[-2:]) != (EMBED_SIZE, EMBED_SIZE):
+                tensor = torch.nn.functional.interpolate(
+                    tensor,
+                    size=(EMBED_SIZE, EMBED_SIZE),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            tensor = (tensor - mean_tensor) / std_tensor
+            outputs.append(model(tensor).numpy().astype(EMBED_DTYPE))
+    return np.concatenate(outputs, axis=0)
+
+
+def embedding_context(embeddings):
+    """Cosine drift at 1, 3 and 7 seconds plus L2 velocity."""
+    values = np.asarray(embeddings, dtype=np.float32)
+    steps = values.shape[0]
+    if steps == 0:
+        return np.zeros((0, 4), dtype=np.float32)
+    norms = np.linalg.norm(values, axis=1, keepdims=True) + 1e-6
+    unit = values / norms
+    drift = np.zeros((steps, 3), dtype=np.float32)
+    for column, lag in enumerate((1, 3, 7)):
+        if steps <= lag:
+            continue
+        similarity = np.sum(unit[lag:] * unit[:-lag], axis=1)
+        drift[lag:, column] = 1.0 - similarity
+    velocity = np.zeros(steps, dtype=np.float32)
+    if steps > 1:
+        velocity[1:] = np.linalg.norm(values[1:] - values[:-1], axis=1)
+    return np.concatenate([drift, velocity.reshape(-1, 1)], axis=1)
+
+
+def video_features(rgb_frames, duration, embedder=None):
+    """Build the per-second feature table, thumbnails and embeddings."""
     if rgb_frames.shape[0] == 0:
         raise RuntimeError("No decoded frames")
     if duration is None or float(duration) <= 0:
@@ -333,7 +453,12 @@ def video_features(rgb_frames, duration):
 
     frame_df = frame_table(source, duration)
     frame_df = frame_df.iloc[:steps].reset_index(drop=True)
-    return frame_df, thumbs
+    frame_df = add_interactions(frame_df)
+    if embedder is not None:
+        embeddings = embed_frames(embedder, source[:steps])
+    else:
+        embeddings = np.zeros((steps, EMBED_DIMS), dtype=EMBED_DTYPE)
+    return frame_df, thumbs, embeddings
 
 
 def _load_local_frames(videos_dir):
@@ -346,7 +471,7 @@ def _load_local_frames(videos_dir):
     return {str(entry["video_id"]): entry["frames"] for entry in entries}
 
 
-def _process_record(record, session, local_frames=None, collect_screen=True):
+def _process_record(record, session, embedder=None, local_frames=None):
     duration = safe_duration(record)
     record_id = str(record["id"])
     try:
@@ -368,8 +493,10 @@ def _process_record(record, session, local_frames=None, collect_screen=True):
                 session=session,
                 timeout=REQUEST_TIMEOUT,
             )
-        frame_df, thumbs = video_features(
-            frames, duration if duration > 0 else float(frames.shape[0])
+        frame_df, thumbs, embeddings = video_features(
+            frames,
+            duration if duration > 0 else float(frames.shape[0]),
+            embedder=embedder,
         )
         effective = duration if duration > 0 else float(frames.shape[0])
         frame_df.insert(0, "video_id", record_id)
@@ -383,13 +510,9 @@ def _process_record(record, session, local_frames=None, collect_screen=True):
                 frame_df[column] = frame_df[column].astype(np.float32)
         frame_df["second"] = frame_df["second"].astype(np.int32)
         frame_df["label"] = frame_df["label"].astype(np.int8)
-        return (
-            frame_df,
-            thumbs if collect_screen else None,
-            None,
-        )
+        return frame_df, thumbs, embeddings, None
     except Exception as exc:
-        return None, None, "%s: %s" % (record_id, exc)
+        return None, None, None, "%s: %s" % (record_id, exc)
 
 
 def select_stratified_records(
@@ -463,25 +586,83 @@ def select_stratified_records(
     return selected
 
 
+def select_extension_records(
+    records, cached_ids, extra_negatives=DEFAULT_EXTRA_NEGATIVES, seed=42
+):
+    """Keep every cached video and add negatives to reach Haggle's prior."""
+    selected = [r for r in records if str(r["id"]) in cached_ids]
+    queues = OrderedDict()
+    for record in records:
+        if record.get("segments"):
+            continue
+        record_id = str(record["id"])
+        if record_id in cached_ids:
+            continue
+        queues.setdefault(str(record.get("person", "")), []).append(record)
+    rng = random.Random(seed)
+    people = list(queues.keys())
+    rng.shuffle(people)
+    for person in people:
+        rng.shuffle(queues[person])
+    added = 0
+    cursor = {person: 0 for person in people}
+    active = list(people)
+    while added < extra_negatives and active:
+        progressed = False
+        for person in list(active):
+            queue = queues[person]
+            position = cursor[person]
+            if position >= len(queue):
+                active.remove(person)
+                continue
+            selected.append(queue[position])
+            cursor[person] = position + 1
+            added += 1
+            progressed = True
+            if added >= extra_negatives:
+                break
+        if not progressed:
+            break
+    print(
+        "Extension adds %d negatives across %d people"
+        % (added, len(set(str(r.get("person", "")) for r in selected))),
+        flush=True,
+    )
+    return selected
+
+
 def build_features_cache(
     metadata_path="train.json",
     videos_dir="videos",
     cache_path="features_cache.pkl",
     screen_path="screen_cache.pkl",
+    embed_path="embed_cache.pkl",
     total=DEFAULT_TOTAL_VIDEOS,
     positives=DEFAULT_POSITIVES,
+    extra_negatives=0,
     workers=DEFAULT_WORKERS,
     force=False,
     offline_frames=False,
+    refresh=False,
 ):
     with open(metadata_path, "r") as handle:
         records = json.load(handle)
     local_frames = _load_local_frames(videos_dir) if offline_frames else {}
     if local_frames:
         records = [r for r in records if str(r["id"]) in local_frames]
-    selected = select_stratified_records(
-        records, total=total, positives=positives
-    )
+    cached_ids = set()
+    if os.path.exists(cache_path):
+        cached_ids = set(
+            str(v) for v in pd.read_pickle(cache_path)["video_id"].unique()
+        )
+    if extra_negatives > 0 and cached_ids:
+        selected = select_extension_records(
+            records, cached_ids, extra_negatives=extra_negatives
+        )
+    else:
+        selected = select_stratified_records(
+            records, total=total, positives=positives
+        )
     people = set(str(record.get("person", "")) for record in selected)
     n_pos = sum(bool(record.get("segments")) for record in selected)
     print(
@@ -507,14 +688,33 @@ def build_features_cache(
     if os.path.exists(screen_path):
         with open(screen_path, "rb") as handle:
             screens = pickle.load(handle)
+    embeddings = {}
+    if os.path.exists(embed_path):
+        with open(embed_path, "rb") as handle:
+            embeddings = pickle.load(handle)
+    if refresh and os.path.exists(embed_path):
+        embeddings = {}
 
-    processed = set(str(v) for v in cached["video_id"].unique()) if not cached.empty else set()
+    # The embedding cache decides what still needs a video download.
+    processed = set(embeddings)
+    if not cached.empty and processed:
+        cached = cached[
+            cached["video_id"].astype(str).isin(processed)
+        ].reset_index(drop=True)
+    else:
+        cached = pd.DataFrame()
     pending = [r for r in selected if str(r["id"]) not in processed]
-    print("%d videos pending (resume: %d cached)" % (len(pending), len(processed)), flush=True)
+    print(
+        "%d videos pending (resume: %d with embeddings)"
+        % (len(pending), len(processed)),
+        flush=True,
+    )
 
     if local_frames:
         print("Offline frame cache: %d videos" % len(local_frames), flush=True)
 
+    embedder = build_embedder(pretrained=True)
+    print("Visual embedder ready: %s" % EMBED_MODEL, flush=True)
     session = build_session(max(2, workers))
     frames = [cached] if not cached.empty else []
     errors = []
@@ -526,11 +726,13 @@ def build_features_cache(
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
-            executor.submit(_process_record, record, session, local_frames): record
+            executor.submit(
+                _process_record, record, session, embedder, local_frames
+            ): record
             for record in pending
         }
         for future in as_completed(futures):
-            frame_df, thumbs, error = future.result()
+            frame_df, thumbs, video_embeddings, error = future.result()
             completed += 1
             if error:
                 errors.append(error)
@@ -538,6 +740,9 @@ def build_features_cache(
                 frame_id = str(frame_df["video_id"].iloc[0])
                 if frame_id not in processed:
                     frames.append(frame_df)
+                if video_embeddings is not None:
+                    embeddings[frame_id] = video_embeddings
+                    processed.add(frame_id)
                 if thumbs is not None and screen_bytes < SCREEN_BUDGET_MB * 1024 * 1024:
                     screens[frame_id] = thumbs
                     screen_bytes += int(thumbs.nbytes)
@@ -545,17 +750,20 @@ def build_features_cache(
                 elapsed = max(time.time() - start, 1e-6)
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
                 merged.to_pickle(cache_path)
+                with open(embed_path, "wb") as handle:
+                    pickle.dump(embeddings, handle, protocol=4)
                 if completed % SCREEN_CHECKPOINT_EVERY == 0 or completed == len(pending):
                     with open(screen_path, "wb") as handle:
                         pickle.dump(screens, handle, protocol=4)
                 print(
-                    "Checkpoint %d/%d | %.2f videos/sec | %d rows | %d videos | %.1f MB | failed %d"
+                    "Checkpoint %d/%d | %.2f videos/sec | %d rows | %d videos | %d embeddings | %.1f MB | failed %d"
                     % (
                         completed,
                         len(pending),
                         completed / elapsed,
                         len(merged),
                         len(screens),
+                        len(embeddings),
                         screen_bytes / (1024.0 * 1024.0),
                         len(errors),
                     ),
@@ -566,6 +774,8 @@ def build_features_cache(
     merged.to_pickle(cache_path)
     with open(screen_path, "wb") as handle:
         pickle.dump(screens, handle, protocol=4)
+    with open(embed_path, "wb") as handle:
+        pickle.dump(embeddings, handle, protocol=4)
     elapsed = max(time.time() - start, 1e-6)
     saved_videos = merged["video_id"].nunique() if not merged.empty else 0
     print(
@@ -590,14 +800,16 @@ def build_features_cache(
     return merged
 
 
-def extract_video_features(path, duration=None):
+def extract_video_features(path, duration=None, embedder=None):
     """Inference-time features for one local video file."""
     frames = stream_1fps(path, duration=duration, size=(FRAME_SIZE, FRAME_SIZE))
-    frame_df, thumbs = video_features(frames, duration)
+    frame_df, thumbs, embeddings = video_features(
+        frames, duration, embedder=embedder
+    )
     for column in frame_df.columns:
         if column != "video_id":
             frame_df[column] = frame_df[column].astype(np.float32)
-    return frame_df, thumbs
+    return frame_df, thumbs, embeddings
 
 
 def parse_args(argv=None):
@@ -606,11 +818,20 @@ def parse_args(argv=None):
     parser.add_argument("--videos-dir", default="videos")
     parser.add_argument("--cache", default="features_cache.pkl")
     parser.add_argument("--screen-cache", default="screen_cache.pkl")
+    parser.add_argument("--embed-cache", default="embed_cache.pkl")
     parser.add_argument("--total", type=int, default=DEFAULT_TOTAL_VIDEOS)
     parser.add_argument("--positives", type=int, default=DEFAULT_POSITIVES)
+    parser.add_argument(
+        "--extra-negatives", type=int, default=DEFAULT_EXTRA_NEGATIVES
+    )
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--offline-frames", action="store_true")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Rebuild the embedding cache from scratch",
+    )
     return parser.parse_args(argv)
 
 
@@ -621,11 +842,14 @@ def main(argv=None):
         videos_dir=args.videos_dir,
         cache_path=args.cache,
         screen_path=args.screen_cache,
+        embed_path=args.embed_cache,
         total=args.total,
         positives=args.positives,
+        extra_negatives=args.extra_negatives,
         workers=args.workers,
         force=args.force,
         offline_frames=args.offline_frames,
+        refresh=args.refresh,
     )
 
 

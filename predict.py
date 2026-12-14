@@ -11,78 +11,91 @@ import numpy as np
 import torch
 
 from engine.decoder import decode_segments
-from engine.ensemble10 import meta_matrix
+from engine.ensemble10 import VisionSequenceEngine, meta_matrix
 from engine.router import video_summary
-from engine.screen_net import ScreenNet
-from engine.temporal_net import TemporalFlowNet
 from extract_features import (
     FEATURE_COLS,
     TEMPORAL_COLS,
+    build_embedder,
+    embedding_context,
     enrich_context,
     extract_video_features,
-    screen_tensor,
     stack_matrix,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKPOINT_PATH = os.path.join(BASE_DIR, "model.joblib")
+TORCH_PATH = os.path.join(BASE_DIR, "redhanded_engine.pt")
 
 
-def _build_vision_ensemble(bundle):
-    ensemble = []
-    for screen_state, temporal_state in zip(
-        bundle["screen_states"], bundle["temporal_states"]
-    ):
-        screen_net = ScreenNet(embed_dim=bundle["screen_dim"])
-        screen_net.load_state_dict(screen_state)
-        screen_net.eval()
-        temporal_net = TemporalFlowNet(
-            screen_dim=bundle["screen_dim"],
-            scalar_dim=bundle["scalar_dim"],
-            hidden_dim=96,
+class _PCAProjection:
+    """Project 1024-d embeddings to the fold-fitted 24-d subspace."""
+
+    def __init__(self, mean, components):
+        self.mean = np.asarray(mean, dtype=np.float32)
+        self.components = np.asarray(components, dtype=np.float32)
+
+    def transform(self, values):
+        values = np.asarray(values, dtype=np.float32)
+        return (values - self.mean) @ self.components.T
+
+
+def _build_vision(payload):
+    pca = _PCAProjection(payload["pca_mean"], payload["pca_components"])
+    engines = []
+    for state in payload["vision_states"]:
+        engine = VisionSequenceEngine(
+            embed_dim=int(payload["vision_dim"]),
+            scalar_dim=int(payload["scalar_dim"]),
+            temporal_dim=int(payload["temporal_dim"]),
+            hidden=int(payload["vision_hidden"]),
         )
-        temporal_net.load_state_dict(temporal_state)
-        temporal_net.eval()
-        ensemble.append((screen_net, temporal_net))
-    return ensemble
+        engine.load_state_dict(state)
+        engine.eval()
+        engines.append(engine)
+    backbone = build_embedder(pretrained=False)
+    backbone.load_state_dict(payload["backbone"])
+    backbone.eval()
+    return pca, engines, backbone
 
 
-def _load_bundle(path):
-    if not os.path.exists(path):
+def _load_checkpoints():
+    if not (os.path.exists(CHECKPOINT_PATH) and os.path.exists(TORCH_PATH)):
         return None
     try:
-        bundle = joblib.load(path)
-        bundle["_vision"] = _build_vision_ensemble(bundle)
+        bundle = joblib.load(CHECKPOINT_PATH)
+        payload = torch.load(TORCH_PATH, map_location="cpu", weights_only=False)
+        pca, engines, backbone = _build_vision(payload)
+        bundle["_pca"] = pca
+        bundle["_vision"] = engines
+        bundle["_backbone"] = backbone
         return bundle
     except Exception as exc:
         print("WARNING: checkpoint unusable (%s)" % exc, file=sys.stderr)
         return None
 
 
-_BUNDLE = _load_bundle(CHECKPOINT_PATH)
+_BUNDLE = _load_checkpoints()
 
 
-def _vision_probabilities(screens, tabular):
+def _vision_probabilities(embeddings, tabular):
     scalar_dim = int(_BUNDLE["scalar_dim"])
     temporal_dim = int(_BUNDLE["temporal_dim"])
-    tensor = torch.from_numpy(screens).unsqueeze(0)
-    steps = tensor.shape[1]
-    flat = tensor.reshape(steps, 6, tensor.shape[-2], tensor.shape[-1])
+    projected = _BUNDLE["_pca"].transform(embeddings)
+    drift = embedding_context(embeddings)
     scalars = torch.from_numpy(tabular[:, :scalar_dim]).unsqueeze(0)
     temporal = torch.from_numpy(
-        tabular[:, scalar_dim:scalar_dim + temporal_dim]
+        np.concatenate(
+            [tabular[:, scalar_dim:scalar_dim + temporal_dim], drift], axis=1
+        ).astype(np.float32)
     ).unsqueeze(0)
-    total = np.zeros(steps, dtype=np.float32)
+    embed = torch.from_numpy(projected.astype(np.float32)).unsqueeze(0)
+    total = np.zeros(embed.shape[1], dtype=np.float32)
     with torch.no_grad():
-        for screen_net, temporal_net in _BUNDLE["_vision"]:
-            embeddings = screen_net(flat).unsqueeze(0)
-            logits = temporal_net(embeddings, scalars, temporal)
+        for engine in _BUNDLE["_vision"]:
+            logits = engine(embed, scalars, temporal)
             total += torch.sigmoid(logits).squeeze(0).numpy().astype(np.float32)
     return total / max(len(_BUNDLE["_vision"]), 1)
-
-
-def _engine_probabilities(rows):
-    return _BUNDLE["engines"].predict(rows)
 
 
 def _meta_probabilities(engines, vision):
@@ -104,20 +117,26 @@ def predict(video_path, duration=None):
     """Return slacking segments as [start, end] pairs, or [] if none."""
     if _BUNDLE is None:
         raise RuntimeError(
-            "model.joblib not found. Train or copy the checkpoint first."
+            "Checkpoints not found. Train or copy model.joblib and "
+            "redhanded_engine.pt first."
         )
 
     try:
-        frame, thumbs = extract_video_features(video_path, duration=duration)
+        frame, thumbs, embeddings = extract_video_features(
+            video_path, duration=duration, embedder=_BUNDLE["_backbone"]
+        )
     except Exception:
         return []
-    if frame is None or frame.empty:
+    if frame is None or frame.empty or embeddings.shape[0] == 0:
         return []
     frame = enrich_context(frame)
 
     effective_duration = float(frame["duration"].iloc[0])
     if effective_duration <= 0:
         effective_duration = float(len(frame))
+    steps = min(int(frame.shape[0]), int(embeddings.shape[0]))
+    frame = frame.iloc[:steps].reset_index(drop=True)
+    embeddings = embeddings[:steps]
 
     tabular = frame[_BUNDLE["tabular_cols"]].to_numpy(dtype=np.float32)
     summary = video_summary(
@@ -128,9 +147,8 @@ def predict(video_path, duration=None):
     if _gate_probability(summary) < float(_BUNDLE["gate_threshold"]):
         return []
 
-    screens = screen_tensor(thumbs)
-    vision = _vision_probabilities(screens, tabular)
-    engines = _engine_probabilities(stack_matrix(tabular, vision))
+    vision = _vision_probabilities(embeddings, tabular)
+    engines = _BUNDLE["engines"].predict(stack_matrix(tabular, vision))
     probability = _meta_probabilities(engines, vision)
     return decode_segments(
         probability,
