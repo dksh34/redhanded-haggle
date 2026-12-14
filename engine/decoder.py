@@ -3,33 +3,62 @@
 import numpy as np
 from numba import njit
 
+NEG_INF = -1.0e9
+
 
 @njit(cache=True)
-def viterbi_decode(probabilities, high_thresh, low_thresh, switch_cost, min_len, duration):
+def viterbi_decode(
+    probabilities,
+    high_thresh,
+    low_thresh,
+    switch_cost,
+    min_len,
+    duration,
+):
+    """Binary Viterbi with entry/exit hysteresis and a switch cost.
+
+    State 1 can only be entered above ``high_thresh`` and is kept only while
+    the probability stays above ``low_thresh``.  Runs shorter than ``min_len``
+    are discarded.
+    """
     steps = probabilities.shape[0]
-    dp = np.zeros((steps, 2), dtype=np.float32)
+    if steps == 0:
+        return np.zeros((0, 2), dtype=np.float64)
+
+    dp = np.full((steps, 2), NEG_INF, dtype=np.float64)
     back = np.zeros((steps, 2), dtype=np.int32)
+
+    first = min(max(probabilities[0], 1e-6), 1.0 - 1e-6)
+    emission = np.log(first) - np.log(1.0 - first)
     dp[0, 0] = 0.0
-    dp[0, 1] = np.log(max(probabilities[0], 1e-6)) - np.log(max(1.0 - probabilities[0], 1e-6))
+    if probabilities[0] >= high_thresh:
+        dp[0, 1] = emission - switch_cost
 
     for index in range(1, steps):
-        value = np.log(max(probabilities[index], 1e-6)) - np.log(max(1.0 - probabilities[index], 1e-6))
-        stay0 = dp[index - 1, 0]
-        switch1 = dp[index - 1, 0] - switch_cost
+        value = min(max(probabilities[index], 1e-6), 1.0 - 1e-6)
+        emission = np.log(value) - np.log(1.0 - value)
+
         if dp[index - 1, 1] - switch_cost > dp[index - 1, 0]:
             dp[index, 0] = dp[index - 1, 1] - switch_cost
             back[index, 0] = 1
         else:
-            dp[index, 0] = stay0
+            dp[index, 0] = dp[index - 1, 0]
             back[index, 0] = 0
-        stay1 = dp[index - 1, 1] + value
-        switch0 = dp[index - 1, 0] + value - switch_cost
-        if switch0 > stay1:
-            dp[index, 1] = switch0
-            back[index, 1] = 0
-        else:
-            dp[index, 1] = stay1
-            back[index, 1] = 1
+
+        best = NEG_INF
+        origin = 1
+        if probabilities[index] >= low_thresh:
+            stay = dp[index - 1, 1] + emission
+            if stay > best:
+                best = stay
+                origin = 1
+        if probabilities[index] >= high_thresh:
+            switch = dp[index - 1, 0] + emission - switch_cost
+            if switch > best:
+                best = switch
+                origin = 0
+        dp[index, 1] = best
+        back[index, 1] = origin
 
     state = 1 if dp[steps - 1, 1] > dp[steps - 1, 0] else 0
     mask = np.zeros(steps, dtype=np.bool_)
@@ -37,11 +66,21 @@ def viterbi_decode(probabilities, high_thresh, low_thresh, switch_cost, min_len,
         mask[index] = state == 1
         state = back[index, state]
 
-    for index in range(1, steps):
-        if mask[index] and not mask[index - 1]:
-            pass
+    count = 0
+    index = 0
+    while index < steps:
+        if not mask[index]:
+            index += 1
+            continue
+        end = index
+        while end < steps and mask[end]:
+            end += 1
+        if end - index >= min_len:
+            count += 1
+        index = end
 
-    segments = []
+    segments = np.zeros((count, 2), dtype=np.float64)
+    found = 0
     index = 0
     while index < steps:
         if not mask[index]:
@@ -54,6 +93,29 @@ def viterbi_decode(probabilities, high_thresh, low_thresh, switch_cost, min_len,
             start = min(float(index), float(duration))
             stop = min(float(end), float(duration))
             if stop > start:
-                segments.append([round(start, 3), round(stop, 3)])
+                segments[found, 0] = round(start, 3)
+                segments[found, 1] = round(stop, 3)
+                found += 1
         index = end
-    return segments
+    return segments[:found]
+
+
+def decode_segments(probabilities, params, duration):
+    """Python wrapper: parameters are ``(high, low, switch_cost, min_len)``."""
+    array = np.ascontiguousarray(np.asarray(probabilities, dtype=np.float64))
+    if array.shape[0] == 0:
+        return []
+    high, low, switch_cost, min_len = params
+    segments = viterbi_decode(
+        array,
+        float(high),
+        float(low),
+        float(switch_cost),
+        int(min_len),
+        float(duration),
+    )
+    return [[float(start), float(end)] for start, end in segments]
+
+
+def to_segments(segments):
+    return [[float(start), float(end)] for start, end in segments]
