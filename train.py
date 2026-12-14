@@ -1,8 +1,9 @@
-"""End-to-end training for the RedHanded engine.
+"""End-to-end training for the RedHanded 10-engine ensemble.
 
-5-fold person-grouped training of ScreenNet + TemporalFlowNet, a Stage 0
-early-exit gate, and stacked LightGBM/CatBoost experts.  Out-of-fold
-probabilities are cached so decoder tuning runs in about a second.
+5-fold person-grouped training of ScreenNet + TemporalFlowNet (engine 10),
+nine tabular engines (engines 1-9), a Stage 0 early-exit gate, and a level-2
+meta-amplifier.  Out-of-fold probabilities are cached so decoder tuning runs
+in about two seconds.
 """
 
 import argparse
@@ -12,7 +13,6 @@ import pickle
 import time
 
 import joblib
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import torch
@@ -22,7 +22,19 @@ torch.set_num_threads(4)
 from sklearn.model_selection import GroupKFold
 from torch.utils.data import DataLoader, Dataset
 
-from engine.decoder import decode_segments, score_grid
+from engine.decoder import score_grid
+from engine.ensemble10 import (
+    CONSENSUS_COLS,
+    ENGINE_NAMES,
+    HAS_CATBOOST,
+    HAS_XGBOOST,
+    TABULAR_ENGINE_NAMES,
+    VISION_ENGINE,
+    EngineBank,
+    MetaAmplifier,
+    engine_weights,
+    meta_matrix,
+)
 from engine.router import build_gate, video_summary
 from engine.screen_net import ScreenNet
 from engine.temporal_net import TemporalFlowNet, focal_loss, soft_temporal_dice
@@ -31,16 +43,10 @@ from extract_features import (
     SCREEN_SIZE,
     STACK_EXTRA_COLS,
     TEMPORAL_COLS,
+    enrich_context,
     screen_tensor,
     stack_matrix,
 )
-
-try:
-    from catboost import CatBoostClassifier
-
-    HAS_CATBOOST = True
-except Exception:
-    HAS_CATBOOST = False
 
 TABULAR_COLS = FEATURE_COLS + TEMPORAL_COLS + ["duration"]
 SCREEN_DIM = 96
@@ -52,10 +58,10 @@ NEURAL_VIDEOS_PER_EPOCH = 240
 BATCH_SIZE = 2
 
 GATE_GRID = [0.05, 0.15, 0.25]
-HIGH_GRID = [0.5, 0.6, 0.7]
-LOW_GRID = [0.3, 0.4]
-SWITCH_GRID = [0.0, 0.5]
-MINLEN_GRID = [1, 2]
+HIGH_GRID = [0.35, 0.45, 0.55, 0.65, 0.75]
+LOW_GRID = [0.2, 0.3, 0.4, 0.5]
+SWITCH_GRID = [0.0, 0.25, 0.5]
+MINLEN_GRID = [1, 2, 3]
 
 
 def truth_segments(labels, duration):
@@ -127,6 +133,8 @@ def load_data(cache_path, screen_path):
     for video_id, video_frame in frame.groupby("video_id", sort=False):
         video_id = str(video_id)
         video_frame = video_frame.sort_values("second").reset_index(drop=True)
+        # Older caches may lack the 30 s / median-offset context columns.
+        video_frame = enrich_context(video_frame.copy())
         offset = -1
         thumb_steps = 0
         if video_id in screen_index:
@@ -327,69 +335,22 @@ def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=1):
     return probabilities
 
 
-def make_experts():
-    lgbm = lgb.LGBMClassifier(
-        objective="binary",
-        n_estimators=350,
-        learning_rate=0.04,
-        num_leaves=31,
-        min_child_samples=60,
-        class_weight="balanced",
-        reg_lambda=1.0,
-        random_state=42,
-        n_jobs=8,
-        verbosity=-1,
-    )
-    cat = None
-    if HAS_CATBOOST:
-        cat = CatBoostClassifier(
-            iterations=300,
-            depth=6,
-            learning_rate=0.05,
-            loss_function="Logloss",
-            random_seed=42,
-            verbose=False,
-            thread_count=8,
-            auto_class_weights="Balanced",
-            allow_writing_files=False,
-        )
-    return lgbm, cat
-
-
-def train_expert(train_ids, data, neural_probabilities):
-    rows = np.concatenate(
-        [
-            stack_matrix(data[v]["tabular"], neural_probabilities[v])
-            for v in train_ids
-        ],
-        axis=0,
-    )
-    labels = np.concatenate([data[v]["labels"] for v in train_ids], axis=0)
-    labels = (labels > 0.5).astype(np.int32)
-    lgbm, cat = make_experts()
-    lgbm.fit(rows, labels)
-    if cat is not None:
-        cat.fit(rows, labels)
-    return lgbm, cat
-
-
-def expert_probabilities(lgbm, cat, video_ids, data, neural_probabilities):
-    probabilities = {}
-    for video_id in video_ids:
-        rows = stack_matrix(data[video_id]["tabular"], neural_probabilities[video_id])
-        prob = lgbm.predict_proba(rows)[:, 1]
-        if cat is not None:
-            prob = 0.5 * prob + 0.5 * cat.predict_proba(rows)[:, 1]
-        probabilities[video_id] = prob.astype(np.float32)
-    return probabilities
+GRID_ARRAYS = (
+    np.asarray(GATE_GRID, dtype=np.float64),
+    np.asarray(HIGH_GRID, dtype=np.float64),
+    np.asarray(LOW_GRID, dtype=np.float64),
+    np.asarray(SWITCH_GRID, dtype=np.float64),
+    np.asarray(MINLEN_GRID, dtype=np.float64),
+)
 
 
 def save_oof(path, oof, data):
+    """Cache per-video engine matrices so tuning never retrains anything."""
     payload = {}
     for video_id, item in oof.items():
         payload[video_id] = {
-            "neural": np.asarray(item["neural"], dtype=np.float32),
-            "expert": np.asarray(item["expert"], dtype=np.float32),
+            "engines": np.asarray(item["engines"], dtype=np.float32),
+            "vision": np.asarray(item["vision"], dtype=np.float32),
             "labels": np.asarray(data[video_id]["labels"], dtype=np.float32),
             "duration": float(data[video_id]["duration"]),
             "truth": data[video_id]["truth"],
@@ -402,49 +363,66 @@ def save_oof(path, oof, data):
     return payload
 
 
-def tune_from_oof(path, alpha=0.0):
-    """Sweep gate and decoder parameters on cached out-of-fold probabilities."""
-    started = time.time()
-    with open(path, "rb") as handle:
-        oof = pickle.load(handle)
-
-    video_ids = sorted(oof)
-    probabilities = []
+def oof_arrays(cached, video_ids, data):
+    """Flatten cached out-of-fold predictions into aligned numpy arrays."""
     offsets = [0]
+    probabilities = []
+    vision = []
+    labels = []
+    gate = []
     durations = []
     truth_starts = []
     truth_ends = []
     truth_offsets = [0]
-    gate = []
+    has_positive = []
     for video_id in video_ids:
-        item = oof[video_id]
-        blended = item["expert"]
-        probabilities.append(np.asarray(blended, dtype=np.float64))
-        offsets.append(offsets[-1] + blended.shape[0])
-        durations.append(item["duration"])
+        item = cached[video_id]
+        engines = np.asarray(item["engines"], dtype=np.float64)
+        probabilities.append(engines)
+        vision.append(np.asarray(item["vision"], dtype=np.float64))
+        offsets.append(offsets[-1] + engines.shape[0])
+        labels.append(np.asarray(item["labels"], dtype=np.float64))
+        gate.append(float(item["gate"]))
+        durations.append(float(item["duration"]))
+        has_positive.append(bool(item["has_positive"]))
         for start, end in item["truth"]:
             truth_starts.append(float(start))
             truth_ends.append(float(end))
         truth_offsets.append(len(truth_starts))
-        gate.append(item["gate"])
+    return {
+        "probabilities": np.concatenate(probabilities, axis=0),
+        "vision": np.concatenate(vision, axis=0),
+        "labels": np.concatenate(labels, axis=0),
+        "offsets": np.asarray(offsets, dtype=np.int64),
+        "gate": np.asarray(gate, dtype=np.float64),
+        "durations": np.asarray(durations, dtype=np.float64),
+        "truth_starts": np.asarray(truth_starts, dtype=np.float64),
+        "truth_ends": np.asarray(truth_ends, dtype=np.float64),
+        "truth_offsets": np.asarray(truth_offsets, dtype=np.int64),
+        "has_positive": has_positive,
+    }
 
-    flat = np.concatenate(probabilities) if probabilities else np.zeros(0)
+
+def tune_flat(flat, label="ensemble"):
+    """Duration-weighted competition F1 over the decoder parameter grid."""
+    started = time.time()
     scores = score_grid(
-        flat,
-        np.asarray(offsets, dtype=np.int64),
-        np.asarray(durations, dtype=np.float64),
-        np.asarray(truth_starts, dtype=np.float64),
-        np.asarray(truth_ends, dtype=np.float64),
-        np.asarray(truth_offsets, dtype=np.int64),
-        np.asarray(gate, dtype=np.float64),
-        np.asarray(GATE_GRID, dtype=np.float64),
-        np.asarray(HIGH_GRID, dtype=np.float64),
-        np.asarray(LOW_GRID, dtype=np.float64),
-        np.asarray(SWITCH_GRID, dtype=np.float64),
-        np.asarray(MINLEN_GRID, dtype=np.float64),
+        flat["probabilities"],
+        flat["offsets"],
+        flat["durations"],
+        flat["truth_starts"],
+        flat["truth_ends"],
+        flat["truth_offsets"],
+        flat["gate"],
+        GRID_ARRAYS[0],
+        GRID_ARRAYS[1],
+        GRID_ARRAYS[2],
+        GRID_ARRAYS[3],
+        GRID_ARRAYS[4],
     )
     best_index = np.unravel_index(scores.argmax(), scores.shape)
     best = {
+        "engine": label,
         "score": float(scores[best_index]),
         "gate_threshold": float(GATE_GRID[best_index[0]]),
         "high_thresh": float(HIGH_GRID[best_index[1]]),
@@ -452,63 +430,63 @@ def tune_from_oof(path, alpha=0.0):
         "switch_cost": float(SWITCH_GRID[best_index[3]]),
         "min_len": int(MINLEN_GRID[best_index[4]]),
         "search_seconds": time.time() - started,
-        "videos": len(video_ids),
+        "videos": int(flat["offsets"].shape[0] - 1),
     }
     print(
-        "Tuned on %d cached OOF videos in %.2f s: F1 %.4f | gate %.2f high %.2f low %.2f switch %.2f min_len %d"
+        "  %-13s F1 %.4f | gate %.2f high %.2f low %.2f switch %.2f min_len %d | %.2f s"
         % (
-            best["videos"],
-            best["search_seconds"],
+            label,
             best["score"],
             best["gate_threshold"],
             best["high_thresh"],
             best["low_thresh"],
             best["switch_cost"],
             best["min_len"],
+            best["search_seconds"],
         ),
         flush=True,
     )
     return best
 
 
-def gated_score(oof, params, gate_threshold):
-    found = 0.0
-    actual_length = 0.0
-    predicted_length = 0.0
-    savings = 0
+def stage0_savings(flat, gate_threshold):
     negatives = 0
-    for video_id, item in oof.items():
-        truth = item["truth"]
-        predicted = []
-        if item["gate"] >= gate_threshold:
-            predicted = decode_segments(
-                item["expert"], params, item["duration"]
-            )
-        elif not truth:
-            savings += 1
-        if not item["has_positive"]:
-            negatives += 1
-        actual = sum(end - start for start, end in truth)
-        predicted_length += sum(end - start for start, end in predicted)
-        actual_length += actual
-        for start, end in predicted:
-            for other_start, other_end in truth:
-                found += max(
-                    0.0, min(end, other_end) - max(start, other_start)
-                )
-    total = actual_length + predicted_length
-    score = 1.0 if total <= 0.0 else 2.0 * found / total
-    return score, 100.0 * savings / max(negatives, 1)
+    saved = 0
+    for index, positive in enumerate(flat["has_positive"]):
+        if positive:
+            continue
+        negatives += 1
+        if flat["gate"][index] < float(gate_threshold):
+            saved += 1
+    return 100.0 * saved / max(negatives, 1)
+
+
+def row_index(offsets, indices):
+    return np.concatenate(
+        [np.arange(offsets[i], offsets[i + 1]) for i in indices]
+    )
+
+
+def stack_rows(video_ids, data, vision):
+    rows = np.concatenate(
+        [stack_matrix(data[v]["tabular"], vision[v]) for v in video_ids], axis=0
+    )
+    labels = np.concatenate(
+        [np.asarray(data[v]["labels"] > 0.5, dtype=np.int32) for v in video_ids],
+        axis=0,
+    )
+    return rows, labels
 
 
 def train(args):
+    started = time.time()
     data = load_data(args.cache, args.screen_cache)
     video_ids = sorted(data)
     persons = np.asarray([data[v]["person"] for v in video_ids])
     if len(video_ids) < 10:
         raise ValueError("Not enough videos with features: %d" % len(video_ids))
     print(
-        "Videos: %d | People: %d | Rows: %d | Features: %d"
+        "Videos: %d | People: %d | Rows: %d | Tabular features: %d"
         % (
             len(video_ids),
             len(set(persons.tolist())),
@@ -517,7 +495,15 @@ def train(args):
         ),
         flush=True,
     )
-    print("CatBoost expert: %s" % ("on" if HAS_CATBOOST else "unavailable"), flush=True)
+    print(
+        "Engines: %d | XGBoost %s | CatBoost %s"
+        % (
+            len(ENGINE_NAMES),
+            "on" if HAS_XGBOOST else "fallback",
+            "on" if HAS_CATBOOST else "fallback",
+        ),
+        flush=True,
+    )
 
     folds = min(5, len(set(persons.tolist())))
     splitter = GroupKFold(n_splits=folds)
@@ -526,6 +512,7 @@ def train(args):
     temporal_nets = []
     gates = []
     fold_rows = []
+    engine_seconds = {}
 
     for fold, (train_index, valid_index) in enumerate(
         splitter.split(video_ids, np.zeros(len(video_ids)), persons), start=1
@@ -543,34 +530,38 @@ def train(args):
             ),
             flush=True,
         )
-        started = time.time()
+        fold_started = time.time()
         screen_net, temporal_net = train_neural(
             train_ids, data, epochs=args.epochs, seed=args.seed + fold
         )
-        neural_train = predict_neural(
-            [screen_net], [temporal_net], train_ids, data
+        neural_train = neural_or_zeros(
+            train_ids, data, predict_neural([screen_net], [temporal_net], train_ids, data)
         )
-        neural_valid = predict_neural(
-            [screen_net], [temporal_net], valid_ids, data
+        neural_valid = neural_or_zeros(
+            valid_ids, data, predict_neural([screen_net], [temporal_net], valid_ids, data)
         )
-        neural_train = neural_or_zeros(train_ids, data, neural_train)
-        neural_valid = neural_or_zeros(valid_ids, data, neural_valid)
-        lgbm, cat = train_expert(train_ids, data, neural_train)
-        expert_valid = expert_probabilities(
-            lgbm, cat, valid_ids, data, neural_valid
-        )
+        print("  vision nets trained in %.1f s" % (time.time() - fold_started), flush=True)
+        rows_train, labels_train = stack_rows(train_ids, data, neural_train)
+        bank = EngineBank(seed=args.seed + fold, threads=args.threads)
+        bank.fit(rows_train, labels_train)
+        for name, seconds in bank.train_seconds.items():
+            engine_seconds.setdefault(name, []).append(seconds)
+        for video_id in valid_ids:
+            rows = stack_matrix(data[video_id]["tabular"], neural_valid[video_id])
+            oof[video_id] = {
+                "engines": bank.predict(rows),
+                "vision": neural_valid[video_id],
+            }
+        del bank
+        del rows_train
         gate = build_gate(
             [data[v]["summary"] for v in train_ids],
             [1 if data[v]["has_positive"] else 0 for v in train_ids],
         )
         for video_id in valid_ids:
-            oof[video_id] = {
-                "neural": neural_valid[video_id],
-                "expert": expert_valid[video_id],
-                "gate": float(
-                    gate.predict_proba([data[video_id]["summary"]])[0, 1]
-                ),
-            }
+            oof[video_id]["gate"] = float(
+                gate.predict_proba([data[video_id]["summary"]])[0, 1]
+            )
         screen_nets.append(screen_net)
         temporal_nets.append(temporal_net)
         gates.append(gate)
@@ -583,60 +574,109 @@ def train(args):
                 "valid_people": len(set(data[v]["person"] for v in valid_ids)),
             }
         )
-        print("  fold %d trained in %.1f s" % (fold, time.time() - started), flush=True)
+        print("  fold %d finished in %.1f s" % (fold, time.time() - fold_started), flush=True)
         save_oof(args.oof_cache, oof, data)
 
     save_oof(args.oof_cache, oof, data)
-    best = tune_from_oof(args.oof_cache)
+    with open(args.oof_cache, "rb") as handle:
+        cached = pickle.load(handle)
+    flat = oof_arrays(cached, video_ids, data)
+    print("Tuning every engine on %d cached OOF videos" % len(video_ids), flush=True)
+    engine_scores = []
+    weights = engine_weights(flat["probabilities"], flat["labels"] > 0.5)
+    for column, name in enumerate(TABULAR_ENGINE_NAMES):
+        single = dict(flat)
+        single["probabilities"] = np.ascontiguousarray(
+            flat["probabilities"][:, column]
+        )
+        engine_scores.append(tune_flat(single, name))
+    vision_flat = dict(flat)
+    vision_flat["probabilities"] = np.ascontiguousarray(flat["vision"])
+    engine_scores.append(tune_flat(vision_flat, VISION_ENGINE))
+
+    features = meta_matrix(
+        flat["probabilities"], flat["vision"], weights, flat["offsets"]
+    )
+    print("Meta features: %d columns" % features.shape[1], flush=True)
+    binary = (flat["labels"] > 0.5).astype(np.int32)
+    meta_oof = np.zeros(features.shape[0], dtype=np.float32)
+    for fold, (train_index, valid_index) in enumerate(
+        splitter.split(video_ids, np.zeros(len(video_ids)), persons), start=1
+    ):
+        train_rows = row_index(flat["offsets"], train_index)
+        valid_rows = row_index(flat["offsets"], valid_index)
+        amplifier = MetaAmplifier(seed=args.seed + fold, threads=args.threads)
+        amplifier.fit(features[train_rows], binary[train_rows])
+        meta_oof[valid_rows] = amplifier.predict_proba(features[valid_rows])[:, 1]
+        print(
+            "  meta fold %d: train %d rows, valid %d rows"
+            % (fold, train_rows.shape[0], valid_rows.shape[0]),
+            flush=True,
+        )
+    ensemble_flat = dict(flat)
+    ensemble_flat["probabilities"] = np.ascontiguousarray(meta_oof.astype(np.float64))
+    best = tune_flat(ensemble_flat, "ensemble10")
+    savings = stage0_savings(flat, best["gate_threshold"])
+    print(
+        "OOF competition F1 (10 engines): %.4f | Stage 0 savings: %.1f%% of negative videos"
+        % (best["score"], savings),
+        flush=True,
+    )
+    vision_map = {v: cached[v]["vision"] for v in video_ids}
+    rows_all, labels_all = stack_rows(video_ids, data, vision_map)
+    print("Training final 9-engine bank on all %d videos" % len(video_ids), flush=True)
+    final_started = time.time()
+    bank = EngineBank(seed=args.seed, threads=args.threads)
+    bank.fit(rows_all, labels_all)
+    print("Final engine bank trained in %.1f s" % (time.time() - final_started), flush=True)
+    final_features = meta_matrix(
+        flat["probabilities"], flat["vision"], weights, flat["offsets"]
+    )
+    meta_model = MetaAmplifier(seed=args.seed, threads=args.threads)
+    meta_model.fit(final_features, binary)
     params = (
         best["high_thresh"],
         best["low_thresh"],
         best["switch_cost"],
         best["min_len"],
     )
-    with open(args.oof_cache, "rb") as handle:
-        cached = pickle.load(handle)
-    score, savings = gated_score(cached, params, best["gate_threshold"])
-    print(
-        "OOF competition F1 with gate: %.4f | Stage 0 savings: %.1f%% of negative videos"
-        % (score, savings),
-        flush=True,
-    )
-
-    all_neural = {}
-    for video_id in video_ids:
-        item = cached[video_id]
-        all_neural[video_id] = item["neural"]
-    started = time.time()
-    lgbm, cat = train_expert(video_ids, data, all_neural)
-    print("Final expert trained in %.1f s" % (time.time() - started), flush=True)
-
-    gate_states = gates
     bundle = {
         "screen_states": [net.state_dict() for net in screen_nets],
         "temporal_states": [net.state_dict() for net in temporal_nets],
-        "gate_states": gate_states,
+        "gate_states": gates,
         "screen_dim": SCREEN_DIM,
         "scalar_dim": SCALAR_DIM,
         "temporal_dim": TEMPORAL_DIM,
         "tabular_cols": TABULAR_COLS,
         "stack_cols": TABULAR_COLS + STACK_EXTRA_COLS,
-        "lgbm": lgbm,
-        "catboost": cat,
+        "engines": bank,
+        "engine_names": list(TABULAR_ENGINE_NAMES),
+        "engine_weights": weights,
+        "meta": meta_model,
+        "meta_cols": list(CONSENSUS_COLS),
         "gate_threshold": best["gate_threshold"],
         "high_thresh": best["high_thresh"],
         "low_thresh": best["low_thresh"],
         "switch_cost": best["switch_cost"],
         "min_len": best["min_len"],
-        "feature_version": 4,
+        "decoder_params": params,
+        "feature_version": 5,
         "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "cv_summary": {
             "folds": fold_rows,
-            "oof_f1": float(score),
+            "engine_scores": engine_scores,
+            "engine_weights": dict(
+                zip(TABULAR_ENGINE_NAMES, [float(w) for w in weights])
+            ),
+            "engine_train_seconds": {
+                name: float(np.mean(values)) for name, values in engine_seconds.items()
+            },
+            "oof_f1": float(best["score"]),
             "stage0_savings_percent": float(savings),
             "videos": len(video_ids),
             "people": len(set(persons.tolist())),
             "tuned": best,
+            "train_seconds": time.time() - started,
         },
     }
     joblib.dump(bundle, args.model_out, compress=3)
@@ -654,20 +694,37 @@ def train(args):
         os.path.getsize(args.model_out) + os.path.getsize(args.torch_out)
     ) / (1024.0 * 1024.0)
     print(
-        "Saved %s and %s (%.2f MB total)"
-        % (args.model_out, args.torch_out, total_mb)
+        "Saved %s and %s (%.2f MB total, limit 95 MB)"
+        % (args.model_out, args.torch_out, total_mb),
+        flush=True,
     )
+    print("Engine table:", flush=True)
+    for row in engine_scores:
+        print(
+            "  %-13s F1 %.4f | gate %.2f high %.2f low %.2f switch %.2f min_len %d"
+            % (
+                row["engine"],
+                row["score"],
+                row["gate_threshold"],
+                row["high_thresh"],
+                row["low_thresh"],
+                row["switch_cost"],
+                row["min_len"],
+            ),
+            flush=True,
+        )
     return bundle
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Train the RedHanded engine")
+    parser = argparse.ArgumentParser(description="Train the RedHanded 10-engine ensemble")
     parser.add_argument("--cache", default="features_cache.pkl")
     parser.add_argument("--screen-cache", default="screen_cache.pkl")
     parser.add_argument("--oof-cache", default="oof_cache.pkl")
     parser.add_argument("--model-out", default="model.joblib")
     parser.add_argument("--torch-out", default="redhanded_engine.pt")
     parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 
