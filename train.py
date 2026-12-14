@@ -16,6 +16,9 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import torch
+
+torch.set_num_threads(4)
+
 from sklearn.model_selection import GroupKFold
 from torch.utils.data import DataLoader, Dataset
 
@@ -25,6 +28,7 @@ from engine.screen_net import ScreenNet
 from engine.temporal_net import TemporalFlowNet, focal_loss, soft_temporal_dice
 from extract_features import (
     FEATURE_COLS,
+    SCREEN_SIZE,
     STACK_EXTRA_COLS,
     TEMPORAL_COLS,
     screen_tensor,
@@ -42,10 +46,10 @@ TABULAR_COLS = FEATURE_COLS + TEMPORAL_COLS + ["duration"]
 SCREEN_DIM = 96
 SCALAR_DIM = len(FEATURE_COLS)
 TEMPORAL_DIM = len(TEMPORAL_COLS)
-WINDOW = 32
-MAX_EVAL_STEPS = 400
+WINDOW = 24
+MAX_EVAL_STEPS = 300
 NEURAL_VIDEOS_PER_EPOCH = 240
-BATCH_SIZE = 12
+BATCH_SIZE = 2
 
 GATE_GRID = [0.05, 0.15, 0.25]
 HIGH_GRID = [0.5, 0.6, 0.7]
@@ -69,34 +73,86 @@ def truth_segments(labels, duration):
     return segments
 
 
-def load_data(cache_path, screen_path):
-    frame = pd.read_pickle(cache_path)
+def build_screen_memmap(screen_path, npy_path, index_path):
+    """Write thumbnails to a memmapped array so training stays small in RAM."""
     with open(screen_path, "rb") as handle:
         screens = pickle.load(handle)
+    total = int(sum(int(value.shape[0]) for value in screens.values()))
+    array = np.lib.format.open_memmap(
+        npy_path,
+        mode="w+",
+        dtype=np.uint8,
+        shape=(total, SCREEN_SIZE, SCREEN_SIZE, 3),
+    )
+    index = {}
+    position = 0
+    for video_id in sorted(screens):
+        value = np.asarray(screens[video_id], dtype=np.uint8)
+        count = int(value.shape[0])
+        array[position:position + count] = value
+        index[video_id] = (position, count)
+        position += count
+    array.flush()
+    del array
+    del screens
+    with open(index_path, "wb") as handle:
+        pickle.dump(index, handle, protocol=4)
+    print(
+        "Screen memmap: %d videos, %.1f MB on disk"
+        % (
+            len(index),
+            total * SCREEN_SIZE * SCREEN_SIZE * 3 / (1024.0 * 1024.0),
+        ),
+        flush=True,
+    )
+    return index
+
+
+def load_screens(screen_path):
+    npy_path = screen_path + ".npy"
+    index_path = screen_path + ".index.pkl"
+    if not (os.path.exists(npy_path) and os.path.exists(index_path)):
+        index = build_screen_memmap(screen_path, npy_path, index_path)
+    else:
+        with open(index_path, "rb") as handle:
+            index = pickle.load(handle)
+    array = np.load(npy_path, mmap_mode="r")
+    return array, index
+
+
+def load_data(cache_path, screen_path):
+    frame = pd.read_pickle(cache_path)
+    screen_array, screen_index = load_screens(screen_path)
     data = {}
     for video_id, video_frame in frame.groupby("video_id", sort=False):
         video_id = str(video_id)
         video_frame = video_frame.sort_values("second").reset_index(drop=True)
-        thumbs = None
-        if video_id in screens:
-            thumbs = np.asarray(screens[video_id], dtype=np.uint8)
+        offset = -1
+        thumb_steps = 0
+        if video_id in screen_index:
+            offset, thumb_steps = screen_index[video_id]
         steps = len(video_frame)
-        if thumbs is not None:
-            steps = min(steps, thumbs.shape[0])
+        if offset >= 0:
+            steps = min(steps, int(thumb_steps))
+        # Long videos are scored on their first MAX_EVAL_STEPS seconds so the
+        # sequence models stay small in memory.
+        steps = min(steps, MAX_EVAL_STEPS)
         if steps < 2:
             continue
         video_frame = video_frame.iloc[:steps]
         tabular = video_frame[TABULAR_COLS].to_numpy(dtype=np.float32)
         labels = video_frame["label"].to_numpy(dtype=np.float32)
-        duration = float(video_frame["duration"].iloc[0])
+        duration = min(float(video_frame["duration"].iloc[0]), float(steps))
         data[video_id] = {
             "person": str(video_frame["person"].iloc[0]),
             "duration": max(duration, float(steps)),
             "tabular": tabular,
-            "screen": screen_tensor(thumbs[:steps]) if thumbs is not None else None,
-            "has_screen": thumbs is not None,
+            "thumbs": screen_array,
+            "thumb_offset": int(offset),
+            "thumb_steps": int(min(thumb_steps, steps)),
+            "has_screen": offset >= 0,
             "labels": labels,
-            "truth": truth_segments(labels, duration),
+            "truth": truth_segments(labels, float(steps)),
             "summary": video_summary(
                 tabular[:, :SCALAR_DIM],
                 tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM],
@@ -119,17 +175,20 @@ class SequenceDataset(Dataset):
 
     def __getitem__(self, index):
         video = self.data[self.video_ids[index]]
-        screen = video["screen"]
+        thumbs = video["thumbs"]
         tabular = video["tabular"]
         labels = video["labels"]
-        steps = min(screen.shape[0], MAX_EVAL_STEPS)
+        steps = min(video["thumb_steps"], MAX_EVAL_STEPS)
         start = 0
         if self.window and steps > self.window:
             start = int(self.rng.randint(0, steps - self.window))
             steps = self.window
         stop = start + steps
+        offset = video["thumb_offset"] + start
+        # Screen tensors are built per window so memory stays small.
+        screen = torch.from_numpy(screen_tensor(thumbs[offset:offset + steps]))
         return (
-            torch.from_numpy(screen[start:stop]),
+            screen,
             torch.from_numpy(tabular[start:stop]),
             torch.from_numpy(labels[start:stop]),
         )
@@ -224,7 +283,7 @@ def train_neural(train_ids, data, epochs=10, seed=42):
     return screen_net, temporal_net
 
 
-def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=8):
+def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=1):
     """Mean probability over every member of the neural ensemble."""
     key = neural_video_ids(list(video_ids), data)
     probabilities = {video_id: np.zeros(len(data[video_id]["labels"]), dtype=np.float32)
@@ -235,14 +294,21 @@ def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=8):
         with torch.no_grad():
             for start in range(0, len(key), batch_size):
                 chunk = key[start:start + batch_size]
-                batch = [
-                    (
-                        torch.from_numpy(data[v]["screen"][:MAX_EVAL_STEPS]),
-                        torch.from_numpy(data[v]["tabular"][:MAX_EVAL_STEPS]),
-                        torch.zeros(data[v]["screen"][:MAX_EVAL_STEPS].shape[0]),
+                batch = []
+                for video_id in chunk:
+                    video = data[video_id]
+                    steps = min(video["thumb_steps"], MAX_EVAL_STEPS)
+                    offset = video["thumb_offset"]
+                    thumbs = video["thumbs"][offset:offset + steps]
+                    batch.append(
+                        (
+                            torch.from_numpy(screen_tensor(thumbs)),
+                            torch.from_numpy(
+                                data[video_id]["tabular"][:steps]
+                            ),
+                            torch.zeros(steps),
+                        )
                     )
-                    for v in chunk
-                ]
                 screens, tabular, labels, mask = collate(batch)
                 logits = forward_batch(
                     screen_net, temporal_net, screens, tabular, mask
@@ -487,6 +553,8 @@ def train(args):
         neural_valid = predict_neural(
             [screen_net], [temporal_net], valid_ids, data
         )
+        neural_train = neural_or_zeros(train_ids, data, neural_train)
+        neural_valid = neural_or_zeros(valid_ids, data, neural_valid)
         lgbm, cat = train_expert(train_ids, data, neural_train)
         expert_valid = expert_probabilities(
             lgbm, cat, valid_ids, data, neural_valid
@@ -495,8 +563,6 @@ def train(args):
             [data[v]["summary"] for v in train_ids],
             [1 if data[v]["has_positive"] else 0 for v in train_ids],
         )
-        neural_train = neural_or_zeros(train_ids, data, neural_train)
-        neural_valid = neural_or_zeros(valid_ids, data, neural_valid)
         for video_id in valid_ids:
             oof[video_id] = {
                 "neural": neural_valid[video_id],
