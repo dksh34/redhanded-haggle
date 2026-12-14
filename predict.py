@@ -18,27 +18,31 @@ from extract_features import (
     FEATURE_COLS,
     TEMPORAL_COLS,
     extract_video_features,
-    probabilities_to_segments,
     screen_tensor,
+    stack_matrix,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKPOINT_PATH = os.path.join(BASE_DIR, "model.joblib")
-TORCH_PATH = os.path.join(BASE_DIR, "redhanded_engine.pt")
 
 
-def _build_engine(bundle):
-    screen_net = ScreenNet(embed_dim=bundle["screen_dim"])
-    screen_net.load_state_dict(bundle["screen_state"])
-    screen_net.eval()
-    temporal_net = TemporalFlowNet(
-        screen_dim=bundle["screen_dim"],
-        scalar_dim=bundle["scalar_dim"],
-        hidden_dim=96,
-    )
-    temporal_net.load_state_dict(bundle["temporal_state"])
-    temporal_net.eval()
-    return screen_net, temporal_net
+def _build_ensemble(bundle):
+    ensemble = []
+    for screen_state, temporal_state in zip(
+        bundle["screen_states"], bundle["temporal_states"]
+    ):
+        screen_net = ScreenNet(embed_dim=bundle["screen_dim"])
+        screen_net.load_state_dict(screen_state)
+        screen_net.eval()
+        temporal_net = TemporalFlowNet(
+            screen_dim=bundle["screen_dim"],
+            scalar_dim=bundle["scalar_dim"],
+            hidden_dim=96,
+        )
+        temporal_net.load_state_dict(temporal_state)
+        temporal_net.eval()
+        ensemble.append((screen_net, temporal_net))
+    return ensemble
 
 
 def _load_bundle(path):
@@ -46,7 +50,7 @@ def _load_bundle(path):
         return None
     try:
         bundle = joblib.load(path)
-        bundle["_screen_net"], bundle["_temporal_net"] = _build_engine(bundle)
+        bundle["_ensemble"] = _build_ensemble(bundle)
         return bundle
     except Exception as exc:
         print("WARNING: checkpoint unusable (%s)" % exc, file=sys.stderr)
@@ -57,29 +61,37 @@ _BUNDLE = _load_bundle(CHECKPOINT_PATH)
 
 
 def _neural_probabilities(screens, tabular):
-    screen_net = _BUNDLE["_screen_net"]
-    temporal_net = _BUNDLE["_temporal_net"]
     scalar_dim = int(_BUNDLE["scalar_dim"])
     temporal_dim = int(_BUNDLE["temporal_dim"])
+    tensor = torch.from_numpy(screens).unsqueeze(0)
+    steps = tensor.shape[1]
+    flat = tensor.reshape(steps, 6, tensor.shape[-2], tensor.shape[-1])
+    scalars = torch.from_numpy(tabular[:, :scalar_dim]).unsqueeze(0)
+    temporal = torch.from_numpy(
+        tabular[:, scalar_dim:scalar_dim + temporal_dim]
+    ).unsqueeze(0)
+    total = np.zeros(steps, dtype=np.float32)
     with torch.no_grad():
-        tensor = torch.from_numpy(screens).unsqueeze(0)
-        steps = tensor.shape[1]
-        embeddings = screen_net(tensor.reshape(steps, 6, tensor.shape[-2], tensor.shape[-1]))
-        embeddings = embeddings.unsqueeze(0)
-        scalars = torch.from_numpy(tabular[:, :scalar_dim]).unsqueeze(0)
-        temporal = torch.from_numpy(
-            tabular[:, scalar_dim:scalar_dim + temporal_dim]
-        ).unsqueeze(0)
-        logits = temporal_net(embeddings, scalars, temporal)
-        return torch.sigmoid(logits).squeeze(0).numpy().astype(np.float32)
+        for screen_net, temporal_net in _BUNDLE["_ensemble"]:
+            embeddings = screen_net(flat).unsqueeze(0)
+            logits = temporal_net(embeddings, scalars, temporal)
+            total += torch.sigmoid(logits).squeeze(0).numpy().astype(np.float32)
+    return total / max(len(_BUNDLE["_ensemble"]), 1)
 
 
-def _expert_probabilities(tabular):
-    probability = _BUNDLE["lgbm"].predict_proba(tabular)[:, 1]
+def _expert_probabilities(rows):
+    probability = _BUNDLE["lgbm"].predict_proba(rows)[:, 1]
     cat = _BUNDLE.get("catboost")
     if cat is not None:
-        probability = 0.5 * probability + 0.5 * cat.predict_proba(tabular)[:, 1]
+        probability = 0.5 * probability + 0.5 * cat.predict_proba(rows)[:, 1]
     return probability.astype(np.float32)
+
+
+def _gate_probability(summary):
+    total = 0.0
+    for gate in _BUNDLE["gate_states"]:
+        total += float(gate.predict_proba(summary.reshape(1, -1))[0, 1])
+    return total / max(len(_BUNDLE["gate_states"]), 1)
 
 
 def predict(video_path, duration=None):
@@ -106,21 +118,14 @@ def predict(video_path, duration=None):
         tabular[:, len(FEATURE_COLS):len(FEATURE_COLS) + len(TEMPORAL_COLS)],
         effective_duration,
     )
-    gate_probability = float(
-        _BUNDLE["gate"].predict_proba(summary.reshape(1, -1))[0, 1]
-    )
-    if gate_probability < float(_BUNDLE["gate_threshold"]):
+    if _gate_probability(summary) < float(_BUNDLE["gate_threshold"]):
         return []
 
     screens = screen_tensor(thumbs)
     neural = _neural_probabilities(screens, tabular)
-    expert = _expert_probabilities(tabular)
-    blended = (
-        float(_BUNDLE["alpha"]) * neural
-        + (1.0 - float(_BUNDLE["alpha"])) * expert
-    )
+    expert = _expert_probabilities(stack_matrix(tabular, neural))
     return decode_segments(
-        blended,
+        expert,
         (
             _BUNDLE["high_thresh"],
             _BUNDLE["low_thresh"],

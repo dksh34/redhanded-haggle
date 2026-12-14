@@ -3,6 +3,33 @@
 import cv2
 import numpy
 
+CONTEXT_BASE = ("motion", "spatial_sparsity", "center_border_ratio")
+CONTEXT_DELTA = ("lab_l_mean", "saturation_mean")
+CONTEXT_WINDOWS = (5, 15)
+
+
+def _rolling_mean(values, window):
+    values = numpy.asarray(values, dtype=numpy.float64)
+    count = values.shape[0]
+    if count == 0:
+        return numpy.zeros(0, dtype=numpy.float64)
+    cumulative = numpy.concatenate([[0.0], numpy.cumsum(values)])
+    index = numpy.arange(count)
+    start = numpy.maximum(0, index - window + 1)
+    lengths = (index - start + 1).astype(numpy.float64)
+    sums = cumulative[index + 1] - cumulative[start]
+    return sums / lengths
+
+
+def _rolling_std(values, window):
+    values = numpy.asarray(values, dtype=numpy.float64)
+    count = values.shape[0]
+    if count == 0:
+        return numpy.zeros(0, dtype=numpy.float64)
+    mean = _rolling_mean(values, window)
+    squared = _rolling_mean(values * values, window)
+    return numpy.sqrt(numpy.maximum(squared - mean * mean, 0.0))
+
 
 def frame_features(rgb_frames):
     rows = []
@@ -57,7 +84,8 @@ def frame_features(rgb_frames):
 
         hue_radians = hue / 179.0 * 2.0 * numpy.pi
         hue_variance = float(
-            1.0 - numpy.sqrt(
+            1.0
+            - numpy.sqrt(
                 numpy.mean(numpy.cos(hue_radians)) ** 2
                 + numpy.mean(numpy.sin(hue_radians)) ** 2
             )
@@ -101,6 +129,40 @@ def frame_features(rgb_frames):
         row["burstiness_10s"] = float(burst_10[index])
         row["burstiness_30s"] = float(burst_30[index])
         row["static_pause"] = float(static_pause[index])
+
+    add_temporal_context(rows)
+    return rows
+
+
+def add_temporal_context(rows):
+    """Rolling 5 s / 15 s context from causal windows.
+
+    Brightness and saturation are expressed as within-video offsets from their
+    median, so absolute screen brightness cannot bias the model.
+    """
+    if not rows:
+        return rows
+    for key in CONTEXT_BASE:
+        values = numpy.asarray([row[key] for row in rows], dtype=numpy.float64)
+        for window in CONTEXT_WINDOWS:
+            mean = _rolling_mean(values, window)
+            std = _rolling_std(values, window)
+            suffix = "%ds" % window
+            for index, row in enumerate(rows):
+                row["%s_roll%s_mean" % (key, suffix)] = float(mean[index])
+                row["%s_roll%s_std" % (key, suffix)] = float(std[index])
+    for key in CONTEXT_DELTA:
+        values = numpy.asarray([row[key] for row in rows], dtype=numpy.float64)
+        delta = values - numpy.median(values)
+        for index, row in enumerate(rows):
+            row["%s_delta" % key] = float(delta[index])
+        for window in CONTEXT_WINDOWS:
+            mean = _rolling_mean(delta, window)
+            std = _rolling_std(delta, window)
+            suffix = "%ds" % window
+            for index, row in enumerate(rows):
+                row["%s_delta_roll%s_mean" % (key, suffix)] = float(mean[index])
+                row["%s_delta_roll%s_std" % (key, suffix)] = float(std[index])
     return rows
 
 

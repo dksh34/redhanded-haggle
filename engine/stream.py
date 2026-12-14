@@ -1,12 +1,14 @@
-"""Ultra-fast in-memory 1 FPS video streamer.
+"""Polite, rate-limit-safe in-memory 1 FPS video streamer.
 
 The video is fetched with one HTTP GET into memory, then decoded with
 keyframe-only skipping.  This removes per-frame HTTP range seeking and most
-B/P-frame decode work.
+B/P-frame decode work without hammering the host.
 """
 
 import io
 import os
+import random
+import time
 
 import av
 import numpy as np
@@ -14,14 +16,31 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+DEFAULT_WORKERS = 6
+DEFAULT_TIMEOUT = (10, 60)
+BACKOFF_STEPS = (1.0, 2.0, 4.0, 8.0)
+RETRY_STATUSES = (429, 503)
 
-def build_session(pool_size=32):
-    """Session with a large connection pool for parallel downloads."""
+
+def build_session(pool_size=6):
+    """Session with a small connection pool that also sets a browser UA."""
     session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": USER_AGENT,
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+            "Connection": "keep-alive",
+        }
+    )
     retry = Retry(
-        total=1,
-        backoff_factor=0.4,
-        status_forcelist=[429, 500, 502, 503, 504],
+        total=0,
+        status_forcelist=(),
+        redirect=True,
     )
     adapter = HTTPAdapter(
         pool_connections=pool_size,
@@ -33,7 +52,7 @@ def build_session(pool_size=32):
     return session
 
 
-_DEFAULT_SESSION = build_session(32)
+_DEFAULT_SESSION = build_session(DEFAULT_WORKERS)
 
 
 def is_url(source):
@@ -42,18 +61,68 @@ def is_url(source):
     )
 
 
-def fetch_bytes(source, session=None, timeout=(4, 12)):
-    """Return the full compressed video payload for a URL or a local path."""
-    if is_url(source):
-        sess = session if session is not None else _DEFAULT_SESSION
-        response = sess.get(source, timeout=timeout)
-        response.raise_for_status()
-        payload = response.content
-        if not payload:
-            raise ValueError("Empty response body from %s" % source)
-        return payload
-    with open(source, "rb") as handle:
-        return handle.read()
+def _backoff(attempt, response=None):
+    """Sleep 1s, 2s, 4s, 8s with jitter; honor a Retry-After header."""
+    delay = BACKOFF_STEPS[min(attempt, len(BACKOFF_STEPS) - 1)]
+    if response is not None:
+        header = response.headers.get("Retry-After")
+        if header:
+            try:
+                delay = max(delay, float(header))
+            except ValueError:
+                pass
+    time.sleep(delay * (0.75 + random.random() * 0.5))
+
+
+def fetch_bytes(source, session=None, timeout=DEFAULT_TIMEOUT, cache_path=None):
+    """Return the full compressed payload for a URL or a local path.
+
+    Rate limits (429/503) are retried with exponential jitter backoff.  When
+    ``cache_path`` is given, the payload is written to ``cache_path + ".part"``
+    and only renamed after it is complete, so a stopped run resumes cleanly.
+    """
+    if not is_url(source):
+        if cache_path and os.path.exists(cache_path):
+            with open(cache_path, "rb") as handle:
+                return handle.read()
+        with open(source, "rb") as handle:
+            return handle.read()
+
+    if cache_path and os.path.exists(cache_path) and os.path.getsize(cache_path) > 1024:
+        with open(cache_path, "rb") as handle:
+            return handle.read()
+
+    sess = session if session is not None else _DEFAULT_SESSION
+    last_error = None
+    for attempt in range(len(BACKOFF_STEPS) + 1):
+        response = None
+        try:
+            with sess.get(
+                source, timeout=timeout, headers={"User-Agent": USER_AGENT}
+            ) as response:
+                if response.status_code in RETRY_STATUSES:
+                    _backoff(attempt, response)
+                    continue
+                response.raise_for_status()
+                payload = response.content
+            if not payload:
+                raise ValueError("Empty response body from %s" % source)
+            if cache_path:
+                parent = os.path.dirname(cache_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                part = cache_path + ".part"
+                with open(part, "wb") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(part, cache_path)
+            return payload
+        except Exception as exc:
+            last_error = exc
+            if attempt < len(BACKOFF_STEPS):
+                _backoff(attempt)
+    raise last_error
 
 
 def _video_stream(container):
@@ -122,18 +191,25 @@ def align_to_seconds(frames, stamps, duration):
     return frames[order[chosen]]
 
 
-def stream_1fps(source, duration=None, size=(96, 96), session=None, timeout=(4, 12)):
+def stream_1fps(
+    source,
+    duration=None,
+    size=(96, 96),
+    session=None,
+    timeout=DEFAULT_TIMEOUT,
+    cache_path=None,
+):
     """Return decoded RGB frames on a 1-second grid as ``uint8 [T, H, W, 3]``."""
     width = int(size[0])
     height = int(size[1])
-    payload = fetch_bytes(source, session=session, timeout=timeout)
+    payload = fetch_bytes(
+        source, session=session, timeout=timeout, cache_path=cache_path
+    )
 
     keyframes = None
     keyframe_stamps = None
     with av.open(io.BytesIO(payload)) as container:
-        keyframes, keyframe_stamps = _decode(
-            container, size=width, keyframe_only=True
-        )
+        keyframes, keyframe_stamps = _decode(container, size=width, keyframe_only=True)
 
     if keyframes.shape[0] >= 2:
         frames = align_to_seconds(keyframes, keyframe_stamps, duration)
@@ -147,9 +223,21 @@ def stream_1fps(source, duration=None, size=(96, 96), session=None, timeout=(4, 
     return np.ascontiguousarray(align_to_seconds(full, full_stamps, duration))
 
 
-def stream_frames(source, size=96, timeout=(4, 12), session=None, duration=None):
+def stream_frames(
+    source,
+    size=96,
+    timeout=DEFAULT_TIMEOUT,
+    session=None,
+    duration=None,
+    cache_path=None,
+):
     """Backwards compatible wrapper returning ``(frames, timestamps)``."""
     frames = stream_1fps(
-        source, duration=duration, size=(size, size), session=session, timeout=timeout
+        source,
+        duration=duration,
+        size=(size, size),
+        session=session,
+        timeout=timeout,
+        cache_path=cache_path,
     )
     return frames, np.arange(frames.shape[0], dtype=np.float32)
