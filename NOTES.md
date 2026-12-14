@@ -192,3 +192,60 @@ Remaining risks that were not removed:
   was not executed; only the video-path and JSON-batch code paths were tested.
 - Predictions are on a one-second grid with a 3-second smoother, so short
   events and exact boundaries remain coarse.
+
+## 2026-12-14 fast streaming, gate and decoder upgrade
+
+Streaming, extraction, training and prediction were rebuilt around a custom
+engine. `engine/stream.py` now does one `requests.Session` GET with a 32-slot
+pool and a strict `(4, 12)` timeout, decodes from `io.BytesIO` with
+`thread_type = "AUTO"` and `skip_frame = "NONKEY"`, resizes natively in C to
+96x96 RGB, and holds frames on an exact 1-second grid. A normal 1 FPS decode
+runs only when fewer than two keyframes are decoded.
+
+`extract_features.py` selects 1,500 videos stratified over all 424 people
+(all positive videos up to 800, then negatives that cover every remaining
+person and every duration, no duration cap), extracts the 16 `color_light`
+features, caches 48x48 screen thumbnails, checkpoints every 250 videos, and
+prints live `videos/sec` with a 32-worker `ThreadPoolExecutor`.
+
+`train.py` trains `ScreenNet` + `TemporalFlowNet` (focal loss + soft temporal
+dice), a Stage 0 early-exit gate (`engine/router.py`), and LightGBM/CatBoost
+experts per fold, then tunes `(gate_threshold, alpha, high_thresh, low_thresh,
+switch_cost, min_len)` on out-of-fold probabilities with Haggle's
+duration-weighted `engine.metrics.competition_f1` and the
+`@numba.njit` hysteresis Viterbi in `engine/decoder.py`. `predict.py` loads the
+bundle once, runs fully offline (`pretrained=False` is no longer needed because
+the engine is from scratch), and returns `[]` on gated videos and bad inputs.
+
+### Measured on this machine (12 CPU cores)
+
+| item | value |
+|---|---:|
+| 32-worker extraction, 120 HTTP-served clips (mean 50 s) | 21.6 videos/sec |
+| same run extrapolated to 1,500 videos | 69 s |
+| offline frame-cache extraction speed (250 videos) | 75.0 videos/sec |
+| 5-fold `competition_f1` out of fold (248 videos, 130 people) | 0.2952 |
+| same score with Stage 0 gate | 0.2963 |
+| Stage 0 compute savings (negative videos gated out) | 15.3% |
+| bundle size `model.joblib` + `redhanded_engine.pt` | 2.46 MB |
+
+Stress tests: a 4 s clip returns `[]` in 0.22 s, a 305 s clip returns
+segments in 0.55 s, a clean 20 s clip returns `[]` in 0.04 s, and a corrupt
+file returns `[]` in 0.00 s. A 50-video run costs 0.033 s/video with the gate
+forced open, so 1,555 videos need about 0.9 min of compute after download.
+
+### Limits found in this environment
+
+- The CDN (`lookout.hackclub.com`) refused or timed out every request during
+  this session, including single requests after the first parallel burst. The
+  1,500-video network run therefore could not be executed here. The 250-video
+  run used the local frame cache `cache/redhanded_frames.pkl` (130 people,
+  videos up to 60 s), so the 424-person coverage is implemented and untested
+  on real downloads.
+- `catboost` could not be installed (network blocked). Training detects this
+  and uses LightGBM alone; `CatBoostClassifier` is wired in and used when the
+  package is present.
+- With the gate on, the model gets 0.2963 versus 0.3386 for the older
+  MobileNet-embedding pipeline on a different sample. The neural branch loses
+  to the tabular expert on 125 positive videos (tuned `alpha` is 0.0), so the
+  visual models need more positive data before they add score.

@@ -6,6 +6,7 @@ import numpy as np
 
 from engine.metrics import competition_f1, overlap
 from engine.decoder import viterbi_decode
+from engine.decoder import decode_segments
 from engine.screen_net import ScreenNet, parameter_count
 from engine.temporal_net import TemporalFlowNet, parameter_count as temporal_parameter_count
 
@@ -24,15 +25,18 @@ def test_metric_short_outside_duration():
 
 def test_decoder_clamps_and_filters():
     probabilities = np.full(8, 0.9, dtype=np.float32)
-    segments = viterbi_decode(
+    segments = decode_segments(
         probabilities,
-        high_thresh=0.7,
-        low_thresh=0.4,
-        switch_cost=0.5,
-        min_len=2,
+        (0.7, 0.4, 0.5, 2),
         duration=6.5,
     )
     assert segments == [[0.0, 6.5]]
+    short = np.full(4, 0.9, dtype=np.float32)
+    assert decode_segments(short, (0.7, 0.4, 0.5, 6), duration=4.0) == []
+    empty = viterbi_decode(
+        np.zeros(0, dtype=np.float32), 0.7, 0.4, 0.5, 2, 0.0
+    )
+    assert empty.shape[0] == 0
 
 
 def test_architecture_parameter_limits():
