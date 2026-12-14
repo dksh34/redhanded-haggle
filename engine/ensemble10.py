@@ -19,10 +19,12 @@ from sklearn.ensemble import (
     RandomForestClassifier,
 )
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import log_loss, roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import QuantileTransformer, RobustScaler
 from torch import nn
+
+from engine.temporal_net import ResidualDilatedBlock
 
 try:
     from xgboost import XGBClassifier
@@ -66,6 +68,112 @@ CONSENSUS_COLS = [
     "vision_roll3",
     "vision_roll11",
 ]
+
+
+def scaled_input_pipeline():
+    """Robust scaling then a normal quantile transform, fitted per fold."""
+    return Pipeline(
+        [
+            ("robust", RobustScaler(quantile_range=(5.0, 95.0))),
+            (
+                "quantile",
+                QuantileTransformer(
+                    n_quantiles=1000,
+                    output_distribution="normal",
+                    subsample=50000,
+                    random_state=0,
+                ),
+            ),
+        ]
+    )
+
+
+class CalibratedLinearEngine:
+    """Robust + quantile scaling with an inner sweep over the L2 strength."""
+
+    def __init__(self, c_values=(0.05, 0.2, 1.0), seed=42):
+        self.c_values = tuple(c_values)
+        self.seed = seed
+        self.scaler = None
+        self.model = None
+        self.best_c = None
+
+    def fit(self, rows, labels):
+        rows = np.asarray(rows, dtype=np.float32)
+        labels = np.asarray(labels, dtype=np.int32)
+        rng = np.random.RandomState(self.seed)
+        order = rng.permutation(rows.shape[0])
+        cut = int(rows.shape[0] * 0.8)
+        train_rows = rows[order[:cut]]
+        holdout_rows = rows[order[cut:]]
+        train_labels = labels[order[:cut]]
+        holdout_labels = labels[order[cut:]]
+        self.scaler = scaled_input_pipeline()
+        train_scaled = self.scaler.fit_transform(train_rows)
+        holdout_scaled = self.scaler.transform(holdout_rows)
+        best_c = self.c_values[0]
+        best_loss = None
+        for value in self.c_values:
+            candidate = LogisticRegression(
+                alpha=1.0 / value,
+                class_weight="balanced",
+                max_iter=1000,
+                solver="lbfgs",
+            )
+            candidate.fit(train_scaled, train_labels)
+            loss = float(
+                log_loss(
+                    holdout_labels,
+                    candidate.predict_proba(holdout_scaled)[:, 1],
+                    labels=[0, 1],
+                )
+            )
+            if best_loss is None or loss < best_loss:
+                best_loss = loss
+                best_c = value
+        self.best_c = float(best_c)
+        self.model = LogisticRegression(
+            alpha=1.0 / self.best_c,
+            class_weight="balanced",
+            max_iter=1000,
+            solver="lbfgs",
+        )
+        self.model.fit(self.scaler.transform(rows), labels)
+        return self
+
+    def predict_proba(self, rows):
+        scaled = self.scaler.transform(np.asarray(rows, dtype=np.float32))
+        return self.model.predict_proba(scaled)
+
+
+class VisionSequenceEngine(nn.Module):
+    """Dilated temporal net with a BiGRU over visual embedding windows."""
+
+    def __init__(self, embed_dim=24, scalar_dim=64, temporal_dim=4, hidden=128):
+        super().__init__()
+        input_dim = embed_dim + scalar_dim + temporal_dim
+        self.input_projection = nn.Conv1d(input_dim, hidden, kernel_size=1)
+        self.blocks = nn.ModuleList(
+            [
+                ResidualDilatedBlock(hidden, dilation)
+                for dilation in (1, 2, 4, 8, 16)
+            ]
+        )
+        self.gru = nn.GRU(
+            hidden, hidden // 2, batch_first=True, bidirectional=True
+        )
+        self.norm = nn.LayerNorm(hidden)
+        self.head = nn.Linear(hidden, 1)
+
+    def forward(self, embeddings, scalars, temporal, mask=None):
+        features = torch.cat([embeddings, scalars, temporal], dim=-1)
+        sequence = features.transpose(1, 2)
+        sequence = self.input_projection(sequence)
+        for block in self.blocks:
+            sequence = block(sequence)
+        sequence = sequence.transpose(1, 2)
+        sequence, _ = self.gru(sequence)
+        return self.head(self.norm(sequence)).squeeze(-1)
 
 
 class _ResidualBlock(nn.Module):
@@ -116,8 +224,7 @@ class ResTabNetClassifier:
         self.seed = seed
         self.threads = threads
         self.dropout = dropout
-        self.mean = None
-        self.scale = None
+        self.scaler = None
         self.model = None
 
     def fit(self, rows, labels):
@@ -125,9 +232,8 @@ class ResTabNetClassifier:
         torch.manual_seed(self.seed)
         rows = np.asarray(rows, dtype=np.float32)
         labels = np.asarray(labels, dtype=np.float32)
-        self.mean = rows.mean(axis=0)
-        self.scale = rows.std(axis=0) + 1e-6
-        normalised = (rows - self.mean) / self.scale
+        self.scaler = scaled_input_pipeline()
+        normalised = self.scaler.fit_transform(rows).astype(np.float32)
         self.model = ResTabNet(
             normalised.shape[1], hidden_dim=self.hidden_dim, dropout=self.dropout
         )
@@ -164,7 +270,7 @@ class ResTabNetClassifier:
 
     def predict_proba(self, rows):
         rows = np.asarray(rows, dtype=np.float32)
-        normalised = (rows - self.mean) / self.scale
+        normalised = self.scaler.transform(rows).astype(np.float32)
         outputs = np.zeros(normalised.shape[0], dtype=np.float32)
         with torch.no_grad():
             for start in range(0, normalised.shape[0], 8192):
@@ -283,12 +389,7 @@ def make_engines(seed=42, threads=6):
     engines["restabnet"] = ResTabNetClassifier(
         threads=min(threads, 4), seed=seed
     )
-    engines["linear"] = make_pipeline(
-        StandardScaler(),
-        LogisticRegression(
-            alpha=2.0, class_weight="balanced", max_iter=1000, solver="lbfgs"
-        ),
-    )
+    engines["linear"] = CalibratedLinearEngine(seed=seed)
     return engines
 
 
@@ -434,11 +535,19 @@ class MetaAmplifier:
         self.seed = seed
         self.threads = threads
         self.blend = blend
-        self.linear = make_pipeline(
-            StandardScaler(),
-            LogisticRegression(
-                alpha=1.4, class_weight="balanced", max_iter=1000, solver="lbfgs"
-            ),
+        self.linear = Pipeline(
+            [
+                ("scale", scaled_input_pipeline()),
+                (
+                    "logistic",
+                    LogisticRegression(
+                        alpha=1.4,
+                        class_weight="balanced",
+                        max_iter=1000,
+                        solver="lbfgs",
+                    ),
+                ),
+            ]
         )
         self.booster = lgb.LGBMClassifier(
             objective="binary",

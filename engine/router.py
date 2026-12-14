@@ -1,9 +1,6 @@
 """Stage-0 gate and Stage-1 expert blending."""
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
 
 def video_summary(features, temporal, duration):
@@ -39,15 +36,28 @@ def video_summary(features, temporal, duration):
 
 
 def build_gate(summaries, labels):
-    model = make_pipeline(
-        StandardScaler(),
-        LogisticRegression(
-            max_iter=1000,
-            class_weight="balanced",
-            alpha=0.5,
-        ),
+    """Stage 0 gate: shallow boosted trees over per-video summaries."""
+    import lightgbm as lgb
+
+    model = lgb.LGBMClassifier(
+        objective="binary",
+        n_estimators=180,
+        learning_rate=0.05,
+        num_leaves=7,
+        min_child_samples=20,
+        colsample_bytree=0.8,
+        subsample=0.9,
+        subsample_freq=1,
+        reg_lambda=2.0,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=4,
+        verbosity=-1,
     )
-    model.fit(np.asarray(summaries, dtype=np.float64), np.asarray(labels, dtype=np.int64))
+    model.fit(
+        np.asarray(summaries, dtype=np.float32),
+        np.asarray(labels, dtype=np.int32),
+    )
     return model
 
 
