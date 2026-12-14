@@ -32,32 +32,34 @@ from engine.ensemble10 import (
     VISION_ENGINE,
     EngineBank,
     MetaAmplifier,
+    VisionSequenceEngine,
     engine_weights,
     meta_matrix,
 )
 from engine.router import build_gate, video_summary
-from engine.screen_net import ScreenNet
-from engine.temporal_net import TemporalFlowNet, focal_loss, soft_temporal_dice
+from engine.temporal_net import focal_loss, soft_temporal_dice
 from extract_features import (
+    EMBED_DIMS,
+    EMBED_MODEL,
     FEATURE_COLS,
-    SCREEN_SIZE,
     STACK_EXTRA_COLS,
     TEMPORAL_COLS,
+    embedding_context,
     enrich_context,
-    screen_tensor,
     stack_matrix,
 )
 
 TABULAR_COLS = FEATURE_COLS + TEMPORAL_COLS + ["duration"]
-SCREEN_DIM = 96
+VISION_DIM = 24
+VISION_HIDDEN = 128
 SCALAR_DIM = len(FEATURE_COLS)
 TEMPORAL_DIM = len(TEMPORAL_COLS)
 WINDOW = 24
 MAX_EVAL_STEPS = 300
-NEURAL_VIDEOS_PER_EPOCH = 240
-BATCH_SIZE = 2
+NEURAL_VIDEOS_PER_EPOCH = 480
+BATCH_SIZE = 8
 
-GATE_GRID = [0.03, 0.08, 0.15]
+GATE_GRID = [0.03, 0.08, 0.15, 0.3, 0.45, 0.6]
 HIGH_GRID = [0.3, 0.4, 0.5, 0.6, 0.7]
 LOW_GRID = [0.3, 0.4, 0.5, 0.6, 0.7]
 SWITCH_GRID = [0.0, 0.1, 0.2, 0.4]
@@ -79,69 +81,29 @@ def truth_segments(labels, duration):
     return segments
 
 
-def build_screen_memmap(screen_path, npy_path, index_path):
-    """Write thumbnails to a memmapped array so training stays small in RAM."""
-    with open(screen_path, "rb") as handle:
-        screens = pickle.load(handle)
-    total = int(sum(int(value.shape[0]) for value in screens.values()))
-    array = np.lib.format.open_memmap(
-        npy_path,
-        mode="w+",
-        dtype=np.uint8,
-        shape=(total, SCREEN_SIZE, SCREEN_SIZE, 3),
-    )
-    index = {}
-    position = 0
-    for video_id in sorted(screens):
-        value = np.asarray(screens[video_id], dtype=np.uint8)
-        count = int(value.shape[0])
-        array[position:position + count] = value
-        index[video_id] = (position, count)
-        position += count
-    array.flush()
-    del array
-    del screens
-    with open(index_path, "wb") as handle:
-        pickle.dump(index, handle, protocol=4)
-    print(
-        "Screen memmap: %d videos, %.1f MB on disk"
-        % (
-            len(index),
-            total * SCREEN_SIZE * SCREEN_SIZE * 3 / (1024.0 * 1024.0),
-        ),
-        flush=True,
-    )
-    return index
+def load_embeddings(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, "rb") as handle:
+        raw = pickle.load(handle)
+    return {str(key): np.asarray(value) for key, value in raw.items()}
 
 
-def load_screens(screen_path):
-    npy_path = screen_path + ".npy"
-    index_path = screen_path + ".index.pkl"
-    if not (os.path.exists(npy_path) and os.path.exists(index_path)):
-        index = build_screen_memmap(screen_path, npy_path, index_path)
-    else:
-        with open(index_path, "rb") as handle:
-            index = pickle.load(handle)
-    array = np.load(npy_path, mmap_mode="r")
-    return array, index
-
-
-def load_data(cache_path, screen_path):
+def load_data(cache_path, embed_path="embed_cache.pkl"):
     frame = pd.read_pickle(cache_path)
-    screen_array, screen_index = load_screens(screen_path)
+    embeddings = load_embeddings(embed_path)
     data = {}
     for video_id, video_frame in frame.groupby("video_id", sort=False):
         video_id = str(video_id)
         video_frame = video_frame.sort_values("second").reset_index(drop=True)
         # Older caches may lack the 30 s / median-offset context columns.
         video_frame = enrich_context(video_frame.copy())
-        offset = -1
-        thumb_steps = 0
-        if video_id in screen_index:
-            offset, thumb_steps = screen_index[video_id]
+        embedding = embeddings.get(video_id)
+        has_embed = embedding is not None
+        emb_steps = 0 if not has_embed else int(np.asarray(embedding).shape[0])
         steps = len(video_frame)
-        if offset >= 0:
-            steps = min(steps, int(thumb_steps))
+        if has_embed:
+            steps = min(steps, emb_steps)
         # Long videos are scored on their first MAX_EVAL_STEPS seconds so the
         # sequence models stay small in memory.
         steps = min(steps, MAX_EVAL_STEPS)
@@ -151,14 +113,20 @@ def load_data(cache_path, screen_path):
         tabular = video_frame[TABULAR_COLS].to_numpy(dtype=np.float32)
         labels = video_frame["label"].to_numpy(dtype=np.float32)
         duration = min(float(video_frame["duration"].iloc[0]), float(steps))
+        clipped = None if not has_embed else np.asarray(embedding)[:steps]
+        drift = (
+            np.zeros((steps, 4), dtype=np.float32)
+            if clipped is None
+            else embedding_context(clipped)
+        )
         data[video_id] = {
             "person": str(video_frame["person"].iloc[0]),
             "duration": max(duration, float(steps)),
             "tabular": tabular,
-            "thumbs": screen_array,
-            "thumb_offset": int(offset),
-            "thumb_steps": int(min(thumb_steps, steps)),
-            "has_screen": offset >= 0,
+            "embeddings": clipped,
+            "drift": drift,
+            "has_embed": bool(has_embed),
+            "emb_steps": int(min(emb_steps, steps)),
             "labels": labels,
             "truth": truth_segments(labels, float(steps)),
             "summary": video_summary(
@@ -171,10 +139,36 @@ def load_data(cache_path, screen_path):
     return data
 
 
+def fit_pca(video_ids, data, components=24, max_videos=240, seed=42):
+    """Fold-fitted PCA over the visual embedding space."""
+    from sklearn.decomposition import PCA
+
+    usable = [v for v in video_ids if data[v].get("has_embed")]
+    if not usable:
+        raise ValueError("No videos have visual embeddings")
+    rng = np.random.RandomState(seed)
+    if len(usable) > max_videos:
+        usable = [
+            usable[index]
+            for index in rng.choice(len(usable), max_videos, replace=False)
+        ]
+    rows = np.concatenate(
+        [
+            np.asarray(data[v]["embeddings"][:MAX_EVAL_STEPS], dtype=np.float32)
+            for v in usable
+        ],
+        axis=0,
+    )
+    model = PCA(n_components=components, random_state=seed)
+    model.fit(rows)
+    return model
+
+
 class SequenceDataset(Dataset):
-    def __init__(self, video_ids, data, window=None, seed=0):
+    def __init__(self, video_ids, data, pca, window=None, seed=0):
         self.video_ids = list(video_ids)
         self.data = data
+        self.pca = pca
         self.window = window
         self.rng = np.random.RandomState(seed)
 
@@ -183,56 +177,53 @@ class SequenceDataset(Dataset):
 
     def __getitem__(self, index):
         video = self.data[self.video_ids[index]]
-        thumbs = video["thumbs"]
-        tabular = video["tabular"]
-        labels = video["labels"]
-        steps = min(video["thumb_steps"], MAX_EVAL_STEPS)
+        steps = min(video["emb_steps"], MAX_EVAL_STEPS)
         start = 0
         if self.window and steps > self.window:
             start = int(self.rng.randint(0, steps - self.window))
             steps = self.window
         stop = start + steps
-        offset = video["thumb_offset"] + start
-        # Screen tensors are built per window so memory stays small.
-        screen = torch.from_numpy(screen_tensor(thumbs[offset:offset + steps]))
+        raw = np.asarray(video["embeddings"][start:stop], dtype=np.float32)
+        embedded = np.asarray(self.pca.transform(raw), dtype=np.float32)
+        tabular = video["tabular"][start:stop]
+        scalars = tabular[:, :SCALAR_DIM]
+        temporal = np.concatenate(
+            [tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM], video["drift"][start:stop]],
+            axis=1,
+        )
+        labels = video["labels"][start:stop]
         return (
-            screen,
-            torch.from_numpy(tabular[start:stop]),
-            torch.from_numpy(labels[start:stop]),
+            torch.from_numpy(embedded),
+            torch.from_numpy(np.ascontiguousarray(scalars)),
+            torch.from_numpy(np.ascontiguousarray(temporal)),
+            torch.from_numpy(labels),
         )
 
 
 def collate(batch):
     lengths = [item[0].shape[0] for item in batch]
     max_len = max(lengths)
-    screens = torch.zeros(len(batch), max_len, 6, SCREEN_DIM, SCREEN_DIM)
-    tabular = torch.zeros(len(batch), max_len, batch[0][1].shape[1])
+    embed = torch.zeros(len(batch), max_len, batch[0][0].shape[1])
+    scalars = torch.zeros(len(batch), max_len, batch[0][1].shape[1])
+    temporal = torch.zeros(len(batch), max_len, batch[0][2].shape[1])
     labels = torch.zeros(len(batch), max_len)
     mask = torch.zeros(len(batch), max_len)
-    for index, (screen, tab, label) in enumerate(batch):
-        steps = screen.shape[0]
-        screens[index, :steps] = screen
-        tabular[index, :steps] = tab
-        labels[index, :steps] = label
+    for index, (emb, sca, tem, lab) in enumerate(batch):
+        steps = emb.shape[0]
+        embed[index, :steps] = emb
+        scalars[index, :steps] = sca
+        temporal[index, :steps] = tem
+        labels[index, :steps] = lab
         mask[index, :steps] = 1.0
-    return screens, tabular, labels, mask
-
-
-def forward_batch(screen_net, temporal_net, screens, tabular, mask):
-    batch, steps = screens.shape[0], screens.shape[1]
-    flat = screens.reshape(batch * steps, 6, SCREEN_DIM, SCREEN_DIM)
-    embeddings = screen_net(flat).reshape(batch, steps, -1)
-    scalars = tabular[:, :, :SCALAR_DIM]
-    temporal = tabular[:, :, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM]
-    return temporal_net(embeddings, scalars, temporal, mask=mask)
+    return embed, scalars, temporal, labels, mask
 
 
 def neural_video_ids(video_ids, data):
-    return [v for v in video_ids if data[v].get("has_screen")]
+    return [v for v in video_ids if data[v].get("has_embed")]
 
 
 def neural_or_zeros(video_ids, data, probabilities):
-    """Neural probability per video; zeros where no screen thumbnails exist."""
+    """Vision probability per video; zeros where no embedding exists."""
     result = {}
     for video_id in video_ids:
         count = data[video_id]["labels"].shape[0]
@@ -242,31 +233,33 @@ def neural_or_zeros(video_ids, data, probabilities):
     return result
 
 
-def train_neural(train_ids, data, epochs=10, seed=42):
+def train_vision(train_ids, data, pca, epochs=12, seed=42):
     torch.manual_seed(seed)
-    screen_net = ScreenNet(embed_dim=SCREEN_DIM)
-    temporal_net = TemporalFlowNet(
-        screen_dim=SCREEN_DIM, scalar_dim=SCALAR_DIM, hidden_dim=96
+    engine = VisionSequenceEngine(
+        embed_dim=VISION_DIM,
+        scalar_dim=SCALAR_DIM,
+        temporal_dim=TEMPORAL_DIM + 4,
+        hidden=VISION_HIDDEN,
     )
-    parameters = list(screen_net.parameters()) + list(temporal_net.parameters())
+    parameters = list(engine.parameters())
     optimizer = torch.optim.AdamW(parameters, lr=2e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
     )
-    train_ids = neural_video_ids(train_ids, data)
-    if not train_ids:
-        raise ValueError("No videos have screen thumbnails")
+    ids = neural_video_ids(train_ids, data)
+    if not ids:
+        raise ValueError("No videos have visual embeddings")
     rng = np.random.RandomState(seed)
-    screen_net.train()
-    temporal_net.train()
+    engine.train()
     for epoch in range(epochs):
-        if len(train_ids) > NEURAL_VIDEOS_PER_EPOCH:
-            subset = rng.choice(
-                train_ids, size=NEURAL_VIDEOS_PER_EPOCH, replace=False
-            )
+        if len(ids) > NEURAL_VIDEOS_PER_EPOCH:
+            picked = rng.choice(len(ids), NEURAL_VIDEOS_PER_EPOCH, replace=False)
+            subset = [ids[index] for index in picked]
         else:
-            subset = train_ids
-        dataset = SequenceDataset(subset, data, window=WINDOW, seed=seed + epoch)
+            subset = ids
+        dataset = SequenceDataset(
+            subset, data, pca, window=WINDOW, seed=seed + epoch
+        )
         loader = DataLoader(
             dataset,
             batch_size=BATCH_SIZE,
@@ -274,61 +267,75 @@ def train_neural(train_ids, data, epochs=10, seed=42):
             collate_fn=collate,
             drop_last=False,
         )
-        total = 0.0
-        for screens, tabular, labels, mask in loader:
+        for embed, scalars, temporal, labels, mask in loader:
             optimizer.zero_grad()
-            logits = forward_batch(screen_net, temporal_net, screens, tabular, mask)
+            logits = engine(embed, scalars, temporal, mask=mask)
             loss = focal_loss(logits, labels, mask=mask) + soft_temporal_dice(
                 logits, labels, mask=mask
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(parameters, 5.0)
             optimizer.step()
-            total += float(loss.detach())
         scheduler.step()
-    screen_net.eval()
-    temporal_net.eval()
-    return screen_net, temporal_net
+    engine.eval()
+    return engine
 
 
-def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=1):
-    """Mean probability over every member of the neural ensemble."""
+def predict_vision(engines, video_ids, data, pca, batch_size=2):
+    """Mean probability over every member of the vision ensemble."""
     key = neural_video_ids(list(video_ids), data)
-    probabilities = {video_id: np.zeros(len(data[video_id]["labels"]), dtype=np.float32)
-                     for video_id in key}
-    for screen_net, temporal_net in zip(screen_nets, temporal_nets):
-        screen_net.eval()
-        temporal_net.eval()
+    probabilities = {}
+    if not key:
+        return probabilities
+    for video_id in key:
+        probabilities[video_id] = np.zeros(
+            len(data[video_id]["labels"]), dtype=np.float32
+        )
+    for engine in engines:
+        engine.eval()
         with torch.no_grad():
             for start in range(0, len(key), batch_size):
                 chunk = key[start:start + batch_size]
                 batch = []
                 for video_id in chunk:
                     video = data[video_id]
-                    steps = min(video["thumb_steps"], MAX_EVAL_STEPS)
-                    offset = video["thumb_offset"]
-                    thumbs = video["thumbs"][offset:offset + steps]
+                    steps = min(video["emb_steps"], MAX_EVAL_STEPS)
+                    raw = np.asarray(
+                        video["embeddings"][:steps], dtype=np.float32
+                    )
+                    embedded = np.asarray(
+                        pca.transform(raw), dtype=np.float32
+                    )
+                    tabular = video["tabular"][:steps]
+                    scalars = tabular[:, :SCALAR_DIM]
+                    temporal = np.concatenate(
+                        [
+                            tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM],
+                            video["drift"][:steps],
+                        ],
+                        axis=1,
+                    )
                     batch.append(
                         (
-                            torch.from_numpy(screen_tensor(thumbs)),
-                            torch.from_numpy(
-                                data[video_id]["tabular"][:steps]
-                            ),
+                            torch.from_numpy(embedded),
+                            torch.from_numpy(np.ascontiguousarray(scalars)),
+                            torch.from_numpy(np.ascontiguousarray(temporal)),
                             torch.zeros(steps),
                         )
                     )
-                screens, tabular, labels, mask = collate(batch)
-                logits = forward_batch(
-                    screen_net, temporal_net, screens, tabular, mask
-                )
+                embed, scalars, temporal, labels, mask = collate(batch)
+                logits = engine(embed, scalars, temporal, mask=mask)
                 probs = torch.sigmoid(logits).numpy()
                 for index, video_id in enumerate(chunk):
-                    steps = min(
-                        data[video_id]["tabular"].shape[0], MAX_EVAL_STEPS
+                    steps = int(
+                        min(
+                            data[video_id]["tabular"].shape[0],
+                            MAX_EVAL_STEPS,
+                        )
                     )
-                    if len(screen_nets) > 1:
-                        probabilities[video_id] += probs[index, :steps] / len(
-                            screen_nets
+                    if len(engines) > 1:
+                        probabilities[video_id] += (
+                            probs[index, :steps] / len(engines)
                         )
                     else:
                         probabilities[video_id] = probs[index, :steps]
@@ -403,7 +410,19 @@ def oof_arrays(cached, video_ids, data):
     }
 
 
-def tune_flat(flat, label="ensemble"):
+def gate_skip_fractions(flat, gate_grid):
+    """Share of negative videos that Stage 0 skips at each gate threshold."""
+    negatives = [not value for value in flat["has_positive"]]
+    probabilities = np.asarray(flat["gate"], dtype=np.float64)[np.asarray(negatives)]
+    if probabilities.shape[0] == 0:
+        return np.zeros(len(gate_grid), dtype=np.float64)
+    return np.asarray(
+        [float((probabilities < value).mean()) for value in gate_grid],
+        dtype=np.float64,
+    )
+
+
+def tune_flat(flat, label="ensemble", min_skip=0.5):
     """Duration-weighted competition F1 over the decoder parameter grid."""
     started = time.time()
     scores = score_grid(
@@ -420,9 +439,18 @@ def tune_flat(flat, label="ensemble"):
         GRID_ARRAYS[3],
         GRID_ARRAYS[4],
     )
+    skip = gate_skip_fractions(flat, GATE_GRID)
+    masked = scores.copy()
+    for index, share in enumerate(skip):
+        if share < min_skip:
+            masked[index] = -1.0
+    use_masked = bool(masked.max() > 0.0)
+    if use_masked:
+        scores = masked
     best_index = np.unravel_index(scores.argmax(), scores.shape)
     best = {
         "engine": label,
+        "stage0_skip": float(skip[best_index[0]]),
         "score": float(scores[best_index]),
         "gate_threshold": float(GATE_GRID[best_index[0]]),
         "high_thresh": float(HIGH_GRID[best_index[1]]),
@@ -480,7 +508,7 @@ def stack_rows(video_ids, data, vision):
 
 def train(args):
     started = time.time()
-    data = load_data(args.cache, args.screen_cache)
+    data = load_data(args.cache, args.embed_cache)
     video_ids = sorted(data)
     persons = np.asarray([data[v]["person"] for v in video_ids])
     if len(video_ids) < 10:
@@ -496,6 +524,11 @@ def train(args):
         flush=True,
     )
     print(
+        "Videos with embeddings: %d | feature columns: %d"
+        % (sum(1 for v in video_ids if data[v]["has_embed"]), len(FEATURE_COLS)),
+        flush=True,
+    )
+    print(
         "Engines: %d | XGBoost %s | CatBoost %s"
         % (
             len(ENGINE_NAMES),
@@ -508,8 +541,8 @@ def train(args):
     folds = min(5, len(set(persons.tolist())))
     splitter = GroupKFold(n_splits=folds)
     oof = {}
-    screen_nets = []
-    temporal_nets = []
+    vision_engines = []
+    pcas = []
     gates = []
     fold_rows = []
     engine_seconds = {}
@@ -531,16 +564,19 @@ def train(args):
             flush=True,
         )
         fold_started = time.time()
-        screen_net, temporal_net = train_neural(
-            train_ids, data, epochs=args.epochs, seed=args.seed + fold
+        pca = fit_pca(
+            train_ids, data, components=VISION_DIM, seed=args.seed + fold
+        )
+        engine = train_vision(
+            train_ids, data, pca, epochs=args.epochs, seed=args.seed + fold
         )
         neural_train = neural_or_zeros(
-            train_ids, data, predict_neural([screen_net], [temporal_net], train_ids, data)
+            train_ids, data, predict_vision([engine], train_ids, data, pca)
         )
         neural_valid = neural_or_zeros(
-            valid_ids, data, predict_neural([screen_net], [temporal_net], valid_ids, data)
+            valid_ids, data, predict_vision([engine], valid_ids, data, pca)
         )
-        print("  vision nets trained in %.1f s" % (time.time() - fold_started), flush=True)
+        print("  vision engine trained in %.1f s" % (time.time() - fold_started), flush=True)
         rows_train, labels_train = stack_rows(train_ids, data, neural_train)
         bank = EngineBank(seed=args.seed + fold, threads=args.threads)
         bank.fit(rows_train, labels_train)
@@ -562,8 +598,8 @@ def train(args):
             oof[video_id]["gate"] = float(
                 gate.predict_proba([data[video_id]["summary"]])[0, 1]
             )
-        screen_nets.append(screen_net)
-        temporal_nets.append(temporal_net)
+        vision_engines.append(engine)
+        pcas.append(pca)
         gates.append(gate)
         fold_rows.append(
             {
@@ -641,12 +677,11 @@ def train(args):
         best["min_len"],
     )
     bundle = {
-        "screen_states": [net.state_dict() for net in screen_nets],
-        "temporal_states": [net.state_dict() for net in temporal_nets],
         "gate_states": gates,
-        "screen_dim": SCREEN_DIM,
         "scalar_dim": SCALAR_DIM,
         "temporal_dim": TEMPORAL_DIM,
+        "vision_dim": VISION_DIM,
+        "vision_hidden": VISION_HIDDEN,
         "tabular_cols": TABULAR_COLS,
         "stack_cols": TABULAR_COLS + STACK_EXTRA_COLS,
         "engines": bank,
@@ -681,13 +716,18 @@ def train(args):
         },
     }
     joblib.dump(bundle, args.model_out, compress=3)
+    backbone = build_embedder(pretrained=True)
     torch.save(
         {
-            "screen_states": [net.state_dict() for net in screen_nets],
-            "temporal_states": [net.state_dict() for net in temporal_nets],
-            "screen_dim": SCREEN_DIM,
+            "vision_states": [net.state_dict() for net in vision_engines],
+            "pca_mean": pcas[0].mean_,
+            "pca_components": pcas[0].components_,
+            "backbone": backbone.state_dict(),
+            "embed_model": EMBED_MODEL,
+            "vision_dim": VISION_DIM,
+            "vision_hidden": VISION_HIDDEN,
             "scalar_dim": SCALAR_DIM,
-            "temporal_dim": TEMPORAL_DIM,
+            "temporal_dim": TEMPORAL_DIM + 4,
         },
         args.torch_out,
     )
@@ -720,7 +760,7 @@ def train(args):
 def refresh(args):
     """Retrain only the meta-amplifier and decoder tuning from the OOF cache."""
     started = time.time()
-    data = load_data(args.cache, args.screen_cache)
+    data = load_data(args.cache, args.embed_cache)
     video_ids = sorted(data)
     persons = np.asarray([data[v]["person"] for v in video_ids])
     with open(args.oof_cache, "rb") as handle:
@@ -829,11 +869,11 @@ def refresh(args):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train the RedHanded 10-engine ensemble")
     parser.add_argument("--cache", default="features_cache.pkl")
-    parser.add_argument("--screen-cache", default="screen_cache.pkl")
+    parser.add_argument("--embed-cache", default="embed_cache.pkl")
     parser.add_argument("--oof-cache", default="oof_cache.pkl")
     parser.add_argument("--model-out", default="model.joblib")
     parser.add_argument("--torch-out", default="redhanded_engine.pt")
-    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(

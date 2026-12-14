@@ -153,6 +153,9 @@ def score_grid(
             high = high_grid[b]
             for c in range(shape[2]):
                 low = low_grid[c]
+                # Hysteresis needs a gap: entering must be harder than staying.
+                if high < low + 0.05:
+                    continue
                 for d in range(shape[3]):
                     switch_cost = switch_grid[d]
                     for e in range(shape[4]):
