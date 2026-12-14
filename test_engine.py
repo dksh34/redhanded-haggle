@@ -84,7 +84,10 @@ def test_ensemble10_stack_and_meta():
         weights,
         np.asarray([0, 120, 240], dtype=np.int64),
     )
-    assert features.shape == (240, len(TABULAR_ENGINE_NAMES) + 11)
+    assert features.shape == (
+        240,
+        len(TABULAR_ENGINE_NAMES) + 11 + len(TABULAR_ENGINE_NAMES) + 2,
+    )
     amplifier = MetaAmplifier(threads=1).fit(features, labels)
     blended = amplifier.predict_proba(features)[:, 1]
     assert blended.shape == (240,)

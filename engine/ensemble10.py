@@ -352,6 +352,23 @@ def rolling_within(values, window, offsets):
     return result
 
 
+def video_rank(values, offsets):
+    """Percentile rank inside each video, so scale differences cannot bias."""
+    values = np.asarray(values, dtype=np.float64)
+    result = np.zeros(values.shape[0], dtype=np.float64)
+    for index in range(len(offsets) - 1):
+        start = int(offsets[index])
+        stop = int(offsets[index + 1])
+        count = stop - start
+        if count <= 0:
+            continue
+        order = np.argsort(values[start:stop], kind="stable")
+        ranks = np.empty(count, dtype=np.float64)
+        ranks[order] = np.arange(count, dtype=np.float64)
+        result[start:stop] = ranks / max(count - 1.0, 1.0)
+    return result
+
+
 def engine_weights(probabilities, labels):
     """Weight engines by their out-of-fold ranking skill."""
     probabilities = np.asarray(probabilities, dtype=np.float64)
@@ -393,18 +410,27 @@ def consensus_features(probabilities, vision, weights, offsets):
     )
 
 
-def meta_matrix(probabilities, vision, weights, offsets):
+def meta_matrix(probabilities, vision, weights, offsets, ranks=True):
     probabilities = np.asarray(probabilities, dtype=np.float32)
     extra = consensus_features(probabilities, vision, weights, offsets)
-    return np.concatenate(
-        [probabilities, extra.astype(np.float32)], axis=1
-    ).astype(np.float32)
+    blocks = [probabilities, extra.astype(np.float32)]
+    if ranks:
+        ranked = [
+            video_rank(probabilities[:, column], offsets)
+            for column in range(probabilities.shape[1])
+        ]
+        ranked.append(video_rank(np.asarray(vision, dtype=np.float64).reshape(-1), offsets))
+        ranked.append(video_rank(extra[:, 0], offsets))
+        blocks.append(np.stack(ranked, axis=1).astype(np.float32))
+    return np.concatenate(blocks, axis=1).astype(np.float32)
 
 
 class MetaAmplifier:
     """Regularised level-2 blend of a linear and a shallow boosted model."""
 
-    def __init__(self, seed=42, threads=6, blend=0.5):
+    def __init__(self, seed=42, threads=6, blend=0.15, estimators=420,
+                 leaves=31, min_child_samples=40, learning_rate=0.05,
+                 reg_lambda=1.0):
         self.seed = seed
         self.threads = threads
         self.blend = blend
@@ -416,14 +442,14 @@ class MetaAmplifier:
         )
         self.booster = lgb.LGBMClassifier(
             objective="binary",
-            n_estimators=160,
-            learning_rate=0.05,
-            num_leaves=8,
-            min_child_samples=80,
+            n_estimators=estimators,
+            learning_rate=learning_rate,
+            num_leaves=leaves,
+            min_child_samples=min_child_samples,
             colsample_bytree=0.9,
             subsample=0.9,
             subsample_freq=1,
-            reg_lambda=3.0,
+            reg_lambda=reg_lambda,
             class_weight="balanced",
             random_state=seed,
             n_jobs=threads,
