@@ -19,7 +19,13 @@ import numpy as np
 import pandas as pd
 import requests
 
-from engine.color_light import frame_features
+from engine.color_light import (
+    CONTEXT_BASE,
+    CONTEXT_DELTA,
+    CONTEXT_WINDOWS,
+    add_temporal_context,
+    frame_features,
+)
 from engine.stream import build_session, stream_1fps
 
 BASE_FEATURE_COLS = [
@@ -44,13 +50,13 @@ BASE_FEATURE_COLS = [
 
 def _context_columns():
     columns = []
-    for key in ("motion", "spatial_sparsity", "center_border_ratio"):
-        for window in (5, 15):
+    for key in CONTEXT_BASE:
+        for window in CONTEXT_WINDOWS:
             columns.append("%s_roll%ds_mean" % (key, window))
             columns.append("%s_roll%ds_std" % (key, window))
-    for key in ("lab_l_mean", "saturation_mean"):
+    for key in CONTEXT_DELTA:
         columns.append("%s_delta" % key)
-        for window in (5, 15):
+        for window in CONTEXT_WINDOWS:
             columns.append("%s_delta_roll%ds_mean" % (key, window))
             columns.append("%s_delta_roll%ds_std" % (key, window))
     return columns
@@ -249,6 +255,20 @@ def stack_matrix(tabular, neural_probabilities):
     return np.concatenate([rows, neural.reshape(-1, 1), rolls], axis=1).astype(
         np.float32
     )
+
+
+def enrich_context(frame):
+    """Add the current context columns to a table built by an older cache."""
+    missing = [name for name in FEATURE_COLS if name not in frame.columns]
+    if not missing:
+        return frame
+    rows = frame[BASE_FEATURE_COLS].to_dict("records")
+    add_temporal_context(rows)
+    for name in missing:
+        frame[name] = np.asarray(
+            [row[name] for row in rows], dtype=np.float32
+        )
+    return frame
 
 
 def frame_table(rgb_frames, duration):
