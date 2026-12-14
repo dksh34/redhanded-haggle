@@ -547,9 +547,10 @@ def build_features_cache(
     with open(screen_path, "wb") as handle:
         pickle.dump(screens, handle, protocol=4)
     elapsed = max(time.time() - start, 1e-6)
+    saved_videos = merged["video_id"].nunique() if not merged.empty else 0
     print(
-        "Saved %d rows for %d videos to %s"
-        % (len(merged), len(screens), cache_path),
+        "Saved %d rows for %d videos to %s (%d videos have screen thumbnails)"
+        % (len(merged), saved_videos, cache_path, len(screens)),
         flush=True,
     )
     print(
