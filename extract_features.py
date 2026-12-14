@@ -22,7 +22,7 @@ import requests
 from engine.color_light import frame_features
 from engine.stream import build_session, stream_1fps
 
-FEATURE_COLS = [
+BASE_FEATURE_COLS = [
     "motion",
     "spatial_sparsity",
     "center_border_ratio",
@@ -41,12 +41,31 @@ FEATURE_COLS = [
     "static_pause",
 ]
 
+
+def _context_columns():
+    columns = []
+    for key in ("motion", "spatial_sparsity", "center_border_ratio"):
+        for window in (5, 15):
+            columns.append("%s_roll%ds_mean" % (key, window))
+            columns.append("%s_roll%ds_std" % (key, window))
+    for key in ("lab_l_mean", "saturation_mean"):
+        columns.append("%s_delta" % key)
+        for window in (5, 15):
+            columns.append("%s_delta_roll%ds_mean" % (key, window))
+            columns.append("%s_delta_roll%ds_std" % (key, window))
+    return columns
+
+
+FEATURE_COLS = BASE_FEATURE_COLS + _context_columns()
+
 TEMPORAL_COLS = ["motion", "motion_roll3_mean", "motion_roll7_mean", "rel_pos"]
 
 FRAME_SIZE = 96
 SCREEN_SIZE = 48
-DEFAULT_WORKERS = 32
-CHECKPOINT_EVERY = 250
+DEFAULT_WORKERS = 6
+CHECKPOINT_EVERY = 100
+SCREEN_CHECKPOINT_EVERY = 500
+REQUEST_TIMEOUT = (10, 60)
 DEFAULT_TOTAL_VIDEOS = 1500
 DEFAULT_POSITIVES = 800
 SCREEN_BUDGET_MB = 400
@@ -211,6 +230,27 @@ def probabilities_to_segments(
     return segments
 
 
+STACK_EXTRA_COLS = ["neural_prob", "neural_roll3", "neural_roll9"]
+
+
+def neural_roll(probabilities):
+    """3 s and 9 s centered rolling means of a per-second probability."""
+    series = pd.Series(np.asarray(probabilities, dtype=np.float64))
+    roll3 = series.rolling(3, center=True, min_periods=1).mean().to_numpy()
+    roll9 = series.rolling(9, center=True, min_periods=1).mean().to_numpy()
+    return np.stack([roll3, roll9], axis=1).astype(np.float32)
+
+
+def stack_matrix(tabular, neural_probabilities):
+    """Tabular rows plus the neural stream and its rolling context."""
+    rows = np.asarray(tabular, dtype=np.float32)
+    neural = np.asarray(neural_probabilities, dtype=np.float32).reshape(-1)
+    rolls = neural_roll(neural)
+    return np.concatenate([rows, neural.reshape(-1, 1), rolls], axis=1).astype(
+        np.float32
+    )
+
+
 def frame_table(rgb_frames, duration):
     """Per-second light features for an array of RGB frames."""
     rows = frame_features(rgb_frames)
@@ -306,6 +346,7 @@ def _process_record(record, session, local_frames=None, collect_screen=True):
                 duration=duration if duration > 0 else None,
                 size=(FRAME_SIZE, FRAME_SIZE),
                 session=session,
+                timeout=REQUEST_TIMEOUT,
             )
         frame_df, thumbs = video_features(
             frames, duration if duration > 0 else float(frames.shape[0])
@@ -454,7 +495,7 @@ def build_features_cache(
     if local_frames:
         print("Offline frame cache: %d videos" % len(local_frames), flush=True)
 
-    session = build_session(32)
+    session = build_session(max(2, workers))
     frames = [cached] if not cached.empty else []
     errors = []
     start = time.time()
@@ -484,10 +525,11 @@ def build_features_cache(
                 elapsed = max(time.time() - start, 1e-6)
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
                 merged.to_pickle(cache_path)
-                with open(screen_path, "wb") as handle:
-                    pickle.dump(screens, handle, protocol=4)
+                if completed % SCREEN_CHECKPOINT_EVERY == 0 or completed == len(pending):
+                    with open(screen_path, "wb") as handle:
+                        pickle.dump(screens, handle, protocol=4)
                 print(
-                    "Checkpoint %d/%d | %.1f videos/sec | %d rows | %d videos | %.1f MB"
+                    "Checkpoint %d/%d | %.2f videos/sec | %d rows | %d videos | %.1f MB | failed %d"
                     % (
                         completed,
                         len(pending),
@@ -495,6 +537,7 @@ def build_features_cache(
                         len(merged),
                         len(screens),
                         screen_bytes / (1024.0 * 1024.0),
+                        len(errors),
                     ),
                     flush=True,
                 )
@@ -514,8 +557,15 @@ def build_features_cache(
         % (completed / elapsed, elapsed, completed),
         flush=True,
     )
+    success_rate = 100.0 * completed / max(len(pending) + len(processed), 1)
+    print(
+        "Download success rate: %.1f%% (%d ok, %d failed)"
+        % (100.0 - 100.0 * len(errors) / max(len(pending), 1), len(pending) - len(errors), len(errors)),
+        flush=True,
+    )
+    print("Selected-video success rate: %.1f%%" % success_rate, flush=True)
     if errors:
-        print("%d videos failed (first: %s)" % (len(errors), errors[0]), flush=True)
+        print("First failure: %s" % errors[0], flush=True)
     return merged
 
 

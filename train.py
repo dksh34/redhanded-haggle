@@ -1,13 +1,12 @@
 """End-to-end training for the RedHanded engine.
 
 5-fold person-grouped training of ScreenNet + TemporalFlowNet, a Stage 0
-early-exit gate, LightGBM/CatBoost experts, and a tuned hysteresis Viterbi
-decoder scored with the duration-weighted competition F1.
+early-exit gate, and stacked LightGBM/CatBoost experts.  Out-of-fold
+probabilities are cached so decoder tuning runs in about a second.
 """
 
 import argparse
 import datetime
-import itertools
 import os
 import pickle
 import time
@@ -20,12 +19,17 @@ import torch
 from sklearn.model_selection import GroupKFold
 from torch.utils.data import DataLoader, Dataset
 
-from engine.decoder import decode_segments
-from engine.metrics import overlap
+from engine.decoder import decode_segments, score_grid
 from engine.router import build_gate, video_summary
 from engine.screen_net import ScreenNet
 from engine.temporal_net import TemporalFlowNet, focal_loss, soft_temporal_dice
-from extract_features import FEATURE_COLS, TEMPORAL_COLS, screen_tensor
+from extract_features import (
+    FEATURE_COLS,
+    STACK_EXTRA_COLS,
+    TEMPORAL_COLS,
+    screen_tensor,
+    stack_matrix,
+)
 
 try:
     from catboost import CatBoostClassifier
@@ -40,13 +44,14 @@ SCALAR_DIM = len(FEATURE_COLS)
 TEMPORAL_DIM = len(TEMPORAL_COLS)
 WINDOW = 32
 MAX_EVAL_STEPS = 400
+NEURAL_VIDEOS_PER_EPOCH = 240
+BATCH_SIZE = 12
 
-GATE_THRESHOLDS = [0.05, 0.15, 0.25, 0.35]
-ALPHAS = [0.0, 0.25, 0.5, 0.75, 1.0]
-HIGH_THRESHOLDS = [0.5, 0.6, 0.7, 0.8]
-LOW_THRESHOLDS = [0.3, 0.4, 0.5]
-SWITCH_COSTS = [0.0, 0.5, 1.0]
-MIN_LENS = [1, 2, 3]
+GATE_GRID = [0.05, 0.15, 0.25]
+HIGH_GRID = [0.5, 0.6, 0.7]
+LOW_GRID = [0.3, 0.4]
+SWITCH_GRID = [0.0, 0.5]
+MINLEN_GRID = [1, 2]
 
 
 def truth_segments(labels, duration):
@@ -152,7 +157,7 @@ def forward_batch(screen_net, temporal_net, screens, tabular, mask):
     return temporal_net(embeddings, scalars, temporal, mask=mask)
 
 
-def train_neural(train_ids, data, epochs=6, seed=42, verbose=False):
+def train_neural(train_ids, data, epochs=10, seed=42):
     torch.manual_seed(seed)
     screen_net = ScreenNet(embed_dim=SCREEN_DIM)
     temporal_net = TemporalFlowNet(
@@ -160,13 +165,27 @@ def train_neural(train_ids, data, epochs=6, seed=42, verbose=False):
     )
     parameters = list(screen_net.parameters()) + list(temporal_net.parameters())
     optimizer = torch.optim.AdamW(parameters, lr=2e-3, weight_decay=1e-4)
-    dataset = SequenceDataset(train_ids, data, window=WINDOW, seed=seed)
-    loader = DataLoader(
-        dataset, batch_size=8, shuffle=True, collate_fn=collate, drop_last=False
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1)
     )
+    rng = np.random.RandomState(seed)
     screen_net.train()
     temporal_net.train()
     for epoch in range(epochs):
+        if len(train_ids) > NEURAL_VIDEOS_PER_EPOCH:
+            subset = rng.choice(
+                train_ids, size=NEURAL_VIDEOS_PER_EPOCH, replace=False
+            )
+        else:
+            subset = train_ids
+        dataset = SequenceDataset(subset, data, window=WINDOW, seed=seed + epoch)
+        loader = DataLoader(
+            dataset,
+            batch_size=BATCH_SIZE,
+            shuffle=True,
+            collate_fn=collate,
+            drop_last=False,
+        )
         total = 0.0
         for screens, tabular, labels, mask in loader:
             optimizer.zero_grad()
@@ -178,49 +197,49 @@ def train_neural(train_ids, data, epochs=6, seed=42, verbose=False):
             torch.nn.utils.clip_grad_norm_(parameters, 5.0)
             optimizer.step()
             total += float(loss.detach())
-        if verbose:
-            print(
-                "    neural epoch %d/%d loss %.4f"
-                % (epoch + 1, epochs, total / max(len(loader), 1)),
-                flush=True,
-            )
+        scheduler.step()
     screen_net.eval()
     temporal_net.eval()
     return screen_net, temporal_net
 
 
-def predict_neural(screen_net, temporal_net, video_ids, data, batch_size=8):
-    probabilities = {}
-    screen_net.eval()
-    temporal_net.eval()
-    with torch.no_grad():
-        for start in range(0, len(video_ids), batch_size):
-            chunk = video_ids[start:start + batch_size]
-            batch = [
-                (
-                    torch.from_numpy(data[v]["screen"][:MAX_EVAL_STEPS]),
-                    torch.from_numpy(data[v]["tabular"][:MAX_EVAL_STEPS]),
-                    torch.zeros(data[v]["screen"][:MAX_EVAL_STEPS].shape[0]),
+def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=8):
+    """Mean probability over every member of the neural ensemble."""
+    key = list(video_ids)
+    probabilities = {video_id: np.zeros(len(data[video_id]["labels"]), dtype=np.float32)
+                     for video_id in key}
+    for screen_net, temporal_net in zip(screen_nets, temporal_nets):
+        screen_net.eval()
+        temporal_net.eval()
+        with torch.no_grad():
+            for start in range(0, len(key), batch_size):
+                chunk = key[start:start + batch_size]
+                batch = [
+                    (
+                        torch.from_numpy(data[v]["screen"][:MAX_EVAL_STEPS]),
+                        torch.from_numpy(data[v]["tabular"][:MAX_EVAL_STEPS]),
+                        torch.zeros(data[v]["screen"][:MAX_EVAL_STEPS].shape[0]),
+                    )
+                    for v in chunk
+                ]
+                screens, tabular, labels, mask = collate(batch)
+                logits = forward_batch(
+                    screen_net, temporal_net, screens, tabular, mask
                 )
-                for v in chunk
-            ]
-            screens, tabular, labels, mask = collate(batch)
-            logits = forward_batch(screen_net, temporal_net, screens, tabular, mask)
-            probs = torch.sigmoid(logits).numpy()
-            for index, video_id in enumerate(chunk):
-                steps = data[video_id]["tabular"].shape[0]
-                probabilities[video_id] = probs[index, :steps].astype(np.float32)
+                probs = torch.sigmoid(logits).numpy()
+                for index, video_id in enumerate(chunk):
+                    steps = min(
+                        data[video_id]["tabular"].shape[0], MAX_EVAL_STEPS
+                    )
+                    probabilities[video_id] += probs[index, :steps] / len(screen_nets)
     return probabilities
 
 
-def train_experts(train_ids, data):
-    rows = np.concatenate([data[v]["tabular"] for v in train_ids], axis=0)
-    labels = np.concatenate([data[v]["labels"] for v in train_ids], axis=0)
-    labels = (labels > 0.5).astype(np.int32)
+def make_experts():
     lgbm = lgb.LGBMClassifier(
         objective="binary",
-        n_estimators=250,
-        learning_rate=0.05,
+        n_estimators=350,
+        learning_rate=0.04,
         num_leaves=31,
         min_child_samples=60,
         class_weight="balanced",
@@ -229,13 +248,12 @@ def train_experts(train_ids, data):
         n_jobs=8,
         verbosity=-1,
     )
-    lgbm.fit(rows, labels)
     cat = None
     if HAS_CATBOOST:
         cat = CatBoostClassifier(
-            iterations=220,
+            iterations=300,
             depth=6,
-            learning_rate=0.06,
+            learning_rate=0.05,
             loss_function="Logloss",
             random_seed=42,
             verbose=False,
@@ -243,14 +261,30 @@ def train_experts(train_ids, data):
             auto_class_weights="Balanced",
             allow_writing_files=False,
         )
+    return lgbm, cat
+
+
+def train_expert(train_ids, data, neural_probabilities):
+    rows = np.concatenate(
+        [
+            stack_matrix(data[v]["tabular"], neural_probabilities[v])
+            for v in train_ids
+        ],
+        axis=0,
+    )
+    labels = np.concatenate([data[v]["labels"] for v in train_ids], axis=0)
+    labels = (labels > 0.5).astype(np.int32)
+    lgbm, cat = make_experts()
+    lgbm.fit(rows, labels)
+    if cat is not None:
         cat.fit(rows, labels)
     return lgbm, cat
 
 
-def expert_probabilities(lgbm, cat, data, video_ids):
+def expert_probabilities(lgbm, cat, video_ids, data, neural_probabilities):
     probabilities = {}
     for video_id in video_ids:
-        rows = data[video_id]["tabular"]
+        rows = stack_matrix(data[video_id]["tabular"], neural_probabilities[video_id])
         prob = lgbm.predict_proba(rows)[:, 1]
         if cat is not None:
             prob = 0.5 * prob + 0.5 * cat.predict_proba(rows)[:, 1]
@@ -258,73 +292,83 @@ def expert_probabilities(lgbm, cat, data, video_ids):
     return probabilities
 
 
-def decode_all(probabilities_by_video, data, params):
-    segments = {}
-    for video_id, probabilities in probabilities_by_video.items():
-        segments[video_id] = decode_segments(
-            probabilities, params, data[video_id]["duration"]
-        )
-    return segments
+def save_oof(path, oof, data):
+    payload = {}
+    for video_id, item in oof.items():
+        payload[video_id] = {
+            "neural": np.asarray(item["neural"], dtype=np.float32),
+            "expert": np.asarray(item["expert"], dtype=np.float32),
+            "labels": np.asarray(data[video_id]["labels"], dtype=np.float32),
+            "duration": float(data[video_id]["duration"]),
+            "truth": data[video_id]["truth"],
+            "gate": float(item["gate"]),
+            "person": data[video_id]["person"],
+            "has_positive": bool(data[video_id]["has_positive"]),
+        }
+    with open(path, "wb") as handle:
+        pickle.dump(payload, handle, protocol=4)
+    return payload
 
 
-def score_segments(segments, data, video_ids):
-    found = 0.0
-    actual_length = 0.0
-    predicted_length = 0.0
-    for video_id in video_ids:
-        truth = data[video_id]["truth"]
-        predicted = segments[video_id]
-        found += overlap(truth, predicted)
-        actual_length += overlap(truth, truth)
-        predicted_length += overlap(predicted, predicted)
-    total = actual_length + predicted_length
-    if total <= 0.0:
-        return 1.0
-    return 2.0 * found / total
-
-
-def tune_decoder(oof, data, video_ids, gate_probabilities):
-    best = None
+def tune_from_oof(path, alpha=0.0):
+    """Sweep gate and decoder parameters on cached out-of-fold probabilities."""
     started = time.time()
-    for gate_threshold, alpha in itertools.product(GATE_THRESHOLDS, ALPHAS):
-        blended = {}
-        gated_out = 0
-        for video_id in video_ids:
-            gate_open = gate_probabilities[video_id] >= gate_threshold
-            if not gate_open:
-                gated_out += 1
-                blended[video_id] = np.zeros_like(oof[video_id]["neural"])
-                continue
-            blended[video_id] = (
-                alpha * oof[video_id]["neural"]
-                + (1.0 - alpha) * oof[video_id]["expert"]
-            ).astype(np.float32)
-        for high, low, switch_cost, min_len in itertools.product(
-            HIGH_THRESHOLDS, LOW_THRESHOLDS, SWITCH_COSTS, MIN_LENS
-        ):
-            params = (high, low, switch_cost, min_len)
-            segments = decode_all(blended, data, params)
-            score = score_segments(segments, data, video_ids)
-            candidate = {
-                "score": float(score),
-                "gate_threshold": float(gate_threshold),
-                "alpha": float(alpha),
-                "high_thresh": float(high),
-                "low_thresh": float(low),
-                "switch_cost": float(switch_cost),
-                "min_len": int(min_len),
-                "gated_out": int(gated_out),
-            }
-            if best is None or candidate["score"] > best["score"]:
-                best = candidate
-    best["search_seconds"] = time.time() - started
+    with open(path, "rb") as handle:
+        oof = pickle.load(handle)
+
+    video_ids = sorted(oof)
+    probabilities = []
+    offsets = [0]
+    durations = []
+    truth_starts = []
+    truth_ends = []
+    truth_offsets = [0]
+    gate = []
+    for video_id in video_ids:
+        item = oof[video_id]
+        blended = item["expert"]
+        probabilities.append(np.asarray(blended, dtype=np.float64))
+        offsets.append(offsets[-1] + blended.shape[0])
+        durations.append(item["duration"])
+        for start, end in item["truth"]:
+            truth_starts.append(float(start))
+            truth_ends.append(float(end))
+        truth_offsets.append(len(truth_starts))
+        gate.append(item["gate"])
+
+    flat = np.concatenate(probabilities) if probabilities else np.zeros(0)
+    scores = score_grid(
+        flat,
+        np.asarray(offsets, dtype=np.int64),
+        np.asarray(durations, dtype=np.float64),
+        np.asarray(truth_starts, dtype=np.float64),
+        np.asarray(truth_ends, dtype=np.float64),
+        np.asarray(truth_offsets, dtype=np.int64),
+        np.asarray(gate, dtype=np.float64),
+        np.asarray(GATE_GRID, dtype=np.float64),
+        np.asarray(HIGH_GRID, dtype=np.float64),
+        np.asarray(LOW_GRID, dtype=np.float64),
+        np.asarray(SWITCH_GRID, dtype=np.float64),
+        np.asarray(MINLEN_GRID, dtype=np.float64),
+    )
+    best_index = np.unravel_index(scores.argmax(), scores.shape)
+    best = {
+        "score": float(scores[best_index]),
+        "gate_threshold": float(GATE_GRID[best_index[0]]),
+        "high_thresh": float(HIGH_GRID[best_index[1]]),
+        "low_thresh": float(LOW_GRID[best_index[2]]),
+        "switch_cost": float(SWITCH_GRID[best_index[3]]),
+        "min_len": int(MINLEN_GRID[best_index[4]]),
+        "search_seconds": time.time() - started,
+        "videos": len(video_ids),
+    }
     print(
-        "Decoder search: %.1f s | best F1 %.4f at gate=%.2f alpha=%.2f high=%.2f low=%.2f switch=%.2f min_len=%d"
+        "Tuned on %d cached OOF videos in %.2f s: F1 %.4f | gate %.2f high %.2f low %.2f switch %.2f min_len %d"
         % (
+            best["videos"],
             best["search_seconds"],
             best["score"],
             best["gate_threshold"],
-            best["alpha"],
             best["high_thresh"],
             best["low_thresh"],
             best["switch_cost"],
@@ -335,16 +379,34 @@ def tune_decoder(oof, data, video_ids, gate_probabilities):
     return best
 
 
-def final_probabilities(blended, params, data, video_ids, gate_probabilities, gate_threshold):
-    segments = {}
-    for video_id in video_ids:
-        if gate_probabilities[video_id] < gate_threshold:
-            segments[video_id] = []
-        else:
-            segments[video_id] = decode_segments(
-                blended[video_id], params, data[video_id]["duration"]
+def gated_score(oof, params, gate_threshold):
+    found = 0.0
+    actual_length = 0.0
+    predicted_length = 0.0
+    savings = 0
+    negatives = 0
+    for video_id, item in oof.items():
+        truth = item["truth"]
+        predicted = []
+        if item["gate"] >= gate_threshold:
+            predicted = decode_segments(
+                item["expert"], params, item["duration"]
             )
-    return segments
+        elif not truth:
+            savings += 1
+        if not item["has_positive"]:
+            negatives += 1
+        actual = sum(end - start for start, end in truth)
+        predicted_length += sum(end - start for start, end in predicted)
+        actual_length += actual
+        for start, end in predicted:
+            for other_start, other_end in truth:
+                found += max(
+                    0.0, min(end, other_end) - max(start, other_start)
+                )
+    total = actual_length + predicted_length
+    score = 1.0 if total <= 0.0 else 2.0 * found / total
+    return score, 100.0 * savings / max(negatives, 1)
 
 
 def train(args):
@@ -354,11 +416,12 @@ def train(args):
     if len(video_ids) < 10:
         raise ValueError("Not enough videos with features: %d" % len(video_ids))
     print(
-        "Videos: %d | People: %d | Rows: %d"
+        "Videos: %d | People: %d | Rows: %d | Features: %d"
         % (
             len(video_ids),
             len(set(persons.tolist())),
             sum(data[v]["tabular"].shape[0] for v in video_ids),
+            len(FEATURE_COLS),
         ),
         flush=True,
     )
@@ -367,7 +430,9 @@ def train(args):
     folds = min(5, len(set(persons.tolist())))
     splitter = GroupKFold(n_splits=folds)
     oof = {}
-    gate_probabilities = {}
+    screen_nets = []
+    temporal_nets = []
+    gates = []
     fold_rows = []
 
     for fold, (train_index, valid_index) in enumerate(
@@ -390,9 +455,15 @@ def train(args):
         screen_net, temporal_net = train_neural(
             train_ids, data, epochs=args.epochs, seed=args.seed + fold
         )
-        neural = predict_neural(screen_net, temporal_net, valid_ids, data)
-        expert_acc = expert_probabilities(
-            *train_experts(train_ids, data), data=data, video_ids=valid_ids
+        neural_train = predict_neural(
+            [screen_net], [temporal_net], train_ids, data
+        )
+        neural_valid = predict_neural(
+            [screen_net], [temporal_net], valid_ids, data
+        )
+        lgbm, cat = train_expert(train_ids, data, neural_train)
+        expert_valid = expert_probabilities(
+            lgbm, cat, valid_ids, data, neural_valid
         )
         gate = build_gate(
             [data[v]["summary"] for v in train_ids],
@@ -400,12 +471,15 @@ def train(args):
         )
         for video_id in valid_ids:
             oof[video_id] = {
-                "neural": neural[video_id],
-                "expert": expert_acc[video_id],
+                "neural": neural_valid[video_id],
+                "expert": expert_valid[video_id],
+                "gate": float(
+                    gate.predict_proba([data[video_id]["summary"]])[0, 1]
+                ),
             }
-            gate_probabilities[video_id] = float(
-                gate.predict_proba([data[video_id]["summary"]])[0, 1]
-            )
+        screen_nets.append(screen_net)
+        temporal_nets.append(temporal_net)
+        gates.append(gate)
         fold_rows.append(
             {
                 "fold": fold,
@@ -416,78 +490,55 @@ def train(args):
             }
         )
         print("  fold %d trained in %.1f s" % (fold, time.time() - started), flush=True)
+        save_oof(args.oof_cache, oof, data)
 
-    best = tune_decoder(oof, data, video_ids, gate_probabilities)
+    save_oof(args.oof_cache, oof, data)
+    best = tune_from_oof(args.oof_cache)
     params = (
         best["high_thresh"],
         best["low_thresh"],
         best["switch_cost"],
         best["min_len"],
     )
-    blended = {}
+    with open(args.oof_cache, "rb") as handle:
+        cached = pickle.load(handle)
+    score, savings = gated_score(cached, params, best["gate_threshold"])
+    print(
+        "OOF competition F1 with gate: %.4f | Stage 0 savings: %.1f%% of negative videos"
+        % (score, savings),
+        flush=True,
+    )
+
+    all_neural = {}
     for video_id in video_ids:
-        blended[video_id] = (
-            best["alpha"] * oof[video_id]["neural"]
-            + (1.0 - best["alpha"]) * oof[video_id]["expert"]
-        ).astype(np.float32)
-    segments = decode_all(blended, data, params)
-    oof_score = score_segments(segments, data, video_ids)
-    gated_segments = final_probabilities(
-        blended, params, data, video_ids, gate_probabilities, best["gate_threshold"]
-    )
-    gated_score = score_segments(gated_segments, data, video_ids)
+        item = cached[video_id]
+        all_neural[video_id] = item["neural"]
+    started = time.time()
+    lgbm, cat = train_expert(video_ids, data, all_neural)
+    print("Final expert trained in %.1f s" % (time.time() - started), flush=True)
 
-    negatives = [v for v in video_ids if not data[v]["has_positive"]]
-    skipped_negatives = sum(
-        1 for v in negatives if gate_probabilities[v] < best["gate_threshold"]
-    )
-    savings = 100.0 * skipped_negatives / max(len(negatives), 1)
-    print(
-        "OOF competition F1: %.4f (with gate %.4f)" % (oof_score, gated_score),
-        flush=True,
-    )
-    print(
-        "Stage 0 compute savings: %.1f%% of negative videos (+ %d/%d videos gated)"
-        % (
-            savings,
-            sum(1 for v in video_ids if gate_probabilities[v] < best["gate_threshold"]),
-            len(video_ids),
-        ),
-        flush=True,
-    )
-
-    # Final models on all cached data.
-    screen_net, temporal_net = train_neural(
-        video_ids, data, epochs=args.epochs + 2, seed=args.seed
-    )
-    lgbm, cat = train_experts(video_ids, data)
-    gate = build_gate(
-        [data[v]["summary"] for v in video_ids],
-        [1 if data[v]["has_positive"] else 0 for v in video_ids],
-    )
-
+    gate_states = gates
     bundle = {
-        "screen_state": screen_net.state_dict(),
-        "temporal_state": temporal_net.state_dict(),
+        "screen_states": [net.state_dict() for net in screen_nets],
+        "temporal_states": [net.state_dict() for net in temporal_nets],
+        "gate_states": gate_states,
         "screen_dim": SCREEN_DIM,
         "scalar_dim": SCALAR_DIM,
         "temporal_dim": TEMPORAL_DIM,
         "tabular_cols": TABULAR_COLS,
+        "stack_cols": TABULAR_COLS + STACK_EXTRA_COLS,
         "lgbm": lgbm,
         "catboost": cat,
-        "gate": gate,
         "gate_threshold": best["gate_threshold"],
-        "alpha": best["alpha"],
         "high_thresh": best["high_thresh"],
         "low_thresh": best["low_thresh"],
         "switch_cost": best["switch_cost"],
         "min_len": best["min_len"],
-        "feature_version": 3,
+        "feature_version": 4,
         "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "cv_summary": {
             "folds": fold_rows,
-            "oof_f1": float(oof_score),
-            "oof_f1_gated": float(gated_score),
+            "oof_f1": float(score),
             "stage0_savings_percent": float(savings),
             "videos": len(video_ids),
             "people": len(set(persons.tolist())),
@@ -497,8 +548,8 @@ def train(args):
     joblib.dump(bundle, args.model_out, compress=3)
     torch.save(
         {
-            "screen_state": screen_net.state_dict(),
-            "temporal_state": temporal_net.state_dict(),
+            "screen_states": [net.state_dict() for net in screen_nets],
+            "temporal_states": [net.state_dict() for net in temporal_nets],
             "screen_dim": SCREEN_DIM,
             "scalar_dim": SCALAR_DIM,
             "temporal_dim": TEMPORAL_DIM,
@@ -508,7 +559,10 @@ def train(args):
     total_mb = (
         os.path.getsize(args.model_out) + os.path.getsize(args.torch_out)
     ) / (1024.0 * 1024.0)
-    print("Saved %s and %s (%.2f MB total)" % (args.model_out, args.torch_out, total_mb))
+    print(
+        "Saved %s and %s (%.2f MB total)"
+        % (args.model_out, args.torch_out, total_mb)
+    )
     return bundle
 
 
@@ -516,9 +570,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train the RedHanded engine")
     parser.add_argument("--cache", default="features_cache.pkl")
     parser.add_argument("--screen-cache", default="screen_cache.pkl")
+    parser.add_argument("--oof-cache", default="oof_cache.pkl")
     parser.add_argument("--model-out", default="model.joblib")
     parser.add_argument("--torch-out", default="redhanded_engine.pt")
-    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args(argv)
 
