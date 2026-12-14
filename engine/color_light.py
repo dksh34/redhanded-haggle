@@ -4,8 +4,8 @@ import cv2
 import numpy
 
 CONTEXT_BASE = ("motion", "spatial_sparsity", "center_border_ratio")
-CONTEXT_DELTA = ("lab_l_mean", "saturation_mean")
-CONTEXT_WINDOWS = (5, 15)
+CONTEXT_DELTA = ("lab_l_mean", "saturation_mean", "saturation_std", "burstiness_10s")
+CONTEXT_WINDOWS = (5, 15, 30)
 
 
 def _rolling_mean(values, window):
@@ -135,10 +135,10 @@ def frame_features(rgb_frames):
 
 
 def add_temporal_context(rows):
-    """Rolling 5 s / 15 s context from causal windows.
+    """Rolling 5 s / 15 s / 30 s context from causal windows.
 
-    Brightness and saturation are expressed as within-video offsets from their
-    median, so absolute screen brightness cannot bias the model.
+    Brightness, saturation and their bursts are expressed as within-video
+    offsets from their median, so absolute screen levels cannot bias the model.
     """
     if not rows:
         return rows
