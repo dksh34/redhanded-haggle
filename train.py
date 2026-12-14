@@ -77,10 +77,12 @@ def load_data(cache_path, screen_path):
     for video_id, video_frame in frame.groupby("video_id", sort=False):
         video_id = str(video_id)
         video_frame = video_frame.sort_values("second").reset_index(drop=True)
-        if video_id not in screens:
-            continue
-        thumbs = np.asarray(screens[video_id], dtype=np.uint8)
-        steps = min(len(video_frame), thumbs.shape[0])
+        thumbs = None
+        if video_id in screens:
+            thumbs = np.asarray(screens[video_id], dtype=np.uint8)
+        steps = len(video_frame)
+        if thumbs is not None:
+            steps = min(steps, thumbs.shape[0])
         if steps < 2:
             continue
         video_frame = video_frame.iloc[:steps]
@@ -91,7 +93,8 @@ def load_data(cache_path, screen_path):
             "person": str(video_frame["person"].iloc[0]),
             "duration": max(duration, float(steps)),
             "tabular": tabular,
-            "screen": screen_tensor(thumbs[:steps]),
+            "screen": screen_tensor(thumbs[:steps]) if thumbs is not None else None,
+            "has_screen": thumbs is not None,
             "labels": labels,
             "truth": truth_segments(labels, duration),
             "summary": video_summary(
@@ -157,6 +160,21 @@ def forward_batch(screen_net, temporal_net, screens, tabular, mask):
     return temporal_net(embeddings, scalars, temporal, mask=mask)
 
 
+def neural_video_ids(video_ids, data):
+    return [v for v in video_ids if data[v].get("has_screen")]
+
+
+def neural_or_zeros(video_ids, data, probabilities):
+    """Neural probability per video; zeros where no screen thumbnails exist."""
+    result = {}
+    for video_id in video_ids:
+        count = data[video_id]["labels"].shape[0]
+        result[video_id] = probabilities.get(
+            video_id, np.zeros(count, dtype=np.float32)
+        )
+    return result
+
+
 def train_neural(train_ids, data, epochs=10, seed=42):
     torch.manual_seed(seed)
     screen_net = ScreenNet(embed_dim=SCREEN_DIM)
@@ -168,6 +186,9 @@ def train_neural(train_ids, data, epochs=10, seed=42):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1)
     )
+    train_ids = neural_video_ids(train_ids, data)
+    if not train_ids:
+        raise ValueError("No videos have screen thumbnails")
     rng = np.random.RandomState(seed)
     screen_net.train()
     temporal_net.train()
@@ -205,7 +226,7 @@ def train_neural(train_ids, data, epochs=10, seed=42):
 
 def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=8):
     """Mean probability over every member of the neural ensemble."""
-    key = list(video_ids)
+    key = neural_video_ids(list(video_ids), data)
     probabilities = {video_id: np.zeros(len(data[video_id]["labels"]), dtype=np.float32)
                      for video_id in key}
     for screen_net, temporal_net in zip(screen_nets, temporal_nets):
@@ -231,7 +252,12 @@ def predict_neural(screen_nets, temporal_nets, video_ids, data, batch_size=8):
                     steps = min(
                         data[video_id]["tabular"].shape[0], MAX_EVAL_STEPS
                     )
-                    probabilities[video_id] += probs[index, :steps] / len(screen_nets)
+                    if len(screen_nets) > 1:
+                        probabilities[video_id] += probs[index, :steps] / len(
+                            screen_nets
+                        )
+                    else:
+                        probabilities[video_id] = probs[index, :steps]
     return probabilities
 
 
@@ -469,6 +495,8 @@ def train(args):
             [data[v]["summary"] for v in train_ids],
             [1 if data[v]["has_positive"] else 0 for v in train_ids],
         )
+        neural_train = neural_or_zeros(train_ids, data, neural_train)
+        neural_valid = neural_or_zeros(valid_ids, data, neural_valid)
         for video_id in valid_ids:
             oof[video_id] = {
                 "neural": neural_valid[video_id],
