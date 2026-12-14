@@ -57,11 +57,11 @@ MAX_EVAL_STEPS = 300
 NEURAL_VIDEOS_PER_EPOCH = 240
 BATCH_SIZE = 2
 
-GATE_GRID = [0.05, 0.15, 0.25]
-HIGH_GRID = [0.35, 0.45, 0.55, 0.65, 0.75]
-LOW_GRID = [0.2, 0.3, 0.4, 0.5]
-SWITCH_GRID = [0.0, 0.25, 0.5]
-MINLEN_GRID = [1, 2, 3]
+GATE_GRID = [0.03, 0.08, 0.15]
+HIGH_GRID = [0.3, 0.4, 0.5, 0.6, 0.7]
+LOW_GRID = [0.3, 0.4, 0.5, 0.6, 0.7]
+SWITCH_GRID = [0.0, 0.1, 0.2, 0.4]
+MINLEN_GRID = [1, 2, 3, 4]
 
 
 def truth_segments(labels, duration):
@@ -595,7 +595,7 @@ def train(args):
     engine_scores.append(tune_flat(vision_flat, VISION_ENGINE))
 
     features = meta_matrix(
-        flat["probabilities"], flat["vision"], weights, flat["offsets"]
+        flat["probabilities"], flat["vision"], weights, flat["offsets"], ranks=True
     )
     print("Meta features: %d columns" % features.shape[1], flush=True)
     binary = (flat["labels"] > 0.5).astype(np.int32)
@@ -630,7 +630,7 @@ def train(args):
     bank.fit(rows_all, labels_all)
     print("Final engine bank trained in %.1f s" % (time.time() - final_started), flush=True)
     final_features = meta_matrix(
-        flat["probabilities"], flat["vision"], weights, flat["offsets"]
+        flat["probabilities"], flat["vision"], weights, flat["offsets"], ranks=True
     )
     meta_model = MetaAmplifier(seed=args.seed, threads=args.threads)
     meta_model.fit(final_features, binary)
@@ -654,6 +654,7 @@ def train(args):
         "engine_weights": weights,
         "meta": meta_model,
         "meta_cols": list(CONSENSUS_COLS),
+        "meta_feature_dim": int(final_features.shape[1]),
         "gate_threshold": best["gate_threshold"],
         "high_thresh": best["high_thresh"],
         "low_thresh": best["low_thresh"],
@@ -716,6 +717,115 @@ def train(args):
     return bundle
 
 
+def refresh(args):
+    """Retrain only the meta-amplifier and decoder tuning from the OOF cache."""
+    started = time.time()
+    data = load_data(args.cache, args.screen_cache)
+    video_ids = sorted(data)
+    persons = np.asarray([data[v]["person"] for v in video_ids])
+    with open(args.oof_cache, "rb") as handle:
+        cached = pickle.load(handle)
+    missing = [v for v in video_ids if v not in cached]
+    if missing:
+        raise ValueError("%d videos missing from the OOF cache" % len(missing))
+    flat = oof_arrays(cached, video_ids, data)
+    binary = (flat["labels"] > 0.5).astype(np.int32)
+    weights = engine_weights(flat["probabilities"], binary)
+    features = meta_matrix(
+        flat["probabilities"], flat["vision"], weights, flat["offsets"], ranks=True
+    )
+    print(
+        "Refresh: %d videos | %d rows | %d meta features"
+        % (len(video_ids), features.shape[0], features.shape[1]),
+        flush=True,
+    )
+    splitter = GroupKFold(n_splits=min(5, len(set(persons.tolist()))))
+    meta_oof = np.zeros(features.shape[0], dtype=np.float32)
+    for fold, (train_index, valid_index) in enumerate(
+        splitter.split(video_ids, np.zeros(len(video_ids)), persons), start=1
+    ):
+        train_rows = row_index(flat["offsets"], train_index)
+        valid_rows = row_index(flat["offsets"], valid_index)
+        amplifier = MetaAmplifier(seed=args.seed + fold, threads=args.threads)
+        amplifier.fit(features[train_rows], binary[train_rows])
+        meta_oof[valid_rows] = amplifier.predict_proba(features[valid_rows])[:, 1]
+    print("Tuning all engines with the current grid", flush=True)
+    engine_scores = []
+    for column, name in enumerate(TABULAR_ENGINE_NAMES):
+        single = dict(flat)
+        single["probabilities"] = np.ascontiguousarray(flat["probabilities"][:, column])
+        engine_scores.append(tune_flat(single, name))
+    vision_flat = dict(flat)
+    vision_flat["probabilities"] = np.ascontiguousarray(flat["vision"])
+    engine_scores.append(tune_flat(vision_flat, VISION_ENGINE))
+    ensemble_flat = dict(flat)
+    ensemble_flat["probabilities"] = np.ascontiguousarray(meta_oof.astype(np.float64))
+    best = tune_flat(ensemble_flat, "ensemble10")
+    savings = stage0_savings(flat, best["gate_threshold"])
+    print(
+        "Refreshed OOF competition F1: %.4f | Stage 0 savings: %.1f%%"
+        % (best["score"], savings),
+        flush=True,
+    )
+    bundle = joblib.load(args.model_out)
+    bundle["meta"] = MetaAmplifier(seed=args.seed, threads=args.threads).fit(
+        features, binary
+    )
+    bundle["engine_weights"] = weights
+    bundle["meta_feature_dim"] = int(features.shape[1])
+    bundle["gate_threshold"] = best["gate_threshold"]
+    bundle["high_thresh"] = best["high_thresh"]
+    bundle["low_thresh"] = best["low_thresh"]
+    bundle["switch_cost"] = best["switch_cost"]
+    bundle["min_len"] = best["min_len"]
+    bundle["decoder_params"] = (
+        best["high_thresh"],
+        best["low_thresh"],
+        best["switch_cost"],
+        best["min_len"],
+    )
+    bundle["refreshed_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    summary = bundle.get("cv_summary", {})
+    summary.update(
+        {
+            "engine_scores": engine_scores,
+            "engine_weights": dict(
+                zip(TABULAR_ENGINE_NAMES, [float(w) for w in weights])
+            ),
+            "oof_f1": float(best["score"]),
+            "stage0_savings_percent": float(savings),
+            "tuned": best,
+            "refresh_seconds": float(time.time() - started),
+        }
+    )
+    bundle["cv_summary"] = summary
+    joblib.dump(bundle, args.model_out, compress=3)
+    total_mb = (
+        os.path.getsize(args.model_out) + os.path.getsize(args.torch_out)
+    ) / (1024.0 * 1024.0)
+    print(
+        "Saved %s in %.1f s (%.2f MB total with %s)"
+        % (args.model_out, time.time() - started, total_mb, args.torch_out),
+        flush=True,
+    )
+    print("Engine table:", flush=True)
+    for row in engine_scores:
+        print(
+            "  %-13s F1 %.4f | gate %.2f high %.2f low %.2f switch %.2f min_len %d"
+            % (
+                row["engine"],
+                row["score"],
+                row["gate_threshold"],
+                row["high_thresh"],
+                row["low_thresh"],
+                row["switch_cost"],
+                row["min_len"],
+            ),
+            flush=True,
+        )
+    return bundle
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train the RedHanded 10-engine ensemble")
     parser.add_argument("--cache", default="features_cache.pkl")
@@ -726,8 +836,17 @@ def parse_args(argv=None):
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--refresh-meta",
+        action="store_true",
+        help="Retrain only the meta-amplifier from the cached OOF predictions",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    train(parse_args())
+    parsed = parse_args()
+    if parsed.refresh_meta:
+        refresh(parsed)
+    else:
+        train(parsed)

@@ -300,3 +300,61 @@ download.
   `predict.py` still scores the full video.
 - Memory stayed near 1.4 GB during training; screen tensors are now built per
   window and thumbnails are memory mapped.
+
+## 2026-12-14 ten-engine unified ensemble
+
+`engine/ensemble10.py` trains ten different model families on the same 5-fold
+`GroupKFold` person splits of the 1,500-video cache: LightGBM, LightGBM-DART,
+XGBoost, CatBoost, HistGradientBoosting, ExtraTrees, RandomForest, a residual
+tabular MLP (`ResTabNet`), a calibrated L2 logistic model, and the custom
+`ScreenNet + TemporalFlowNet` vision net. `catboost` and `xgboost` now install
+from PyPI, so both run for real; the earlier fallback path stays in the code.
+
+Per-second tabular features grew from 38 to 62: rolling 5 s, 15 s and 30 s
+means and standard deviations of motion, spatial sparsity and center-border
+ratio, plus median-offset deltas of brightness, saturation, saturation spread
+and 10 s burstiness. Old caches are upgraded on load by `enrich_context`, so no
+video was downloaded again.
+
+Cross-engine amplification: for every second the ten probabilities become a
+31-column meta view (ten raw probabilities, weighted consensus, median,
+disagreement std, spread, top-3 mean, vote share, 3 s and 11 s consensus rolls,
+the vision stream with its 3 s and 11 s rolls, and per-video percentile ranks
+of every engine). A level-2 `MetaAmplifier` (logistic + shallow LightGBM blend,
+weights 0.15/0.85) is trained strictly out-of-fold over the same person folds.
+The tuned Numba Viterbi grid now covers gate 3 x high 5 x low 5 x switch 4 x
+min length 4 = 1,200 combinations.
+
+Out-of-fold `competition_f1` on 1,452 videos and 419 people:
+
+| engine | F1 |
+|---|---:|
+| lgbm | 0.4752 |
+| lgbm_dart | 0.4886 |
+| xgboost | 0.4793 |
+| catboost | 0.4650 |
+| histgb | 0.4747 |
+| extratrees | 0.4210 |
+| randomforest | 0.4948 |
+| restabnet | 0.3473 |
+| linear | 0.3667 |
+| vision | 0.0623 |
+| **ensemble10 (meta)** | **0.5003** |
+
+Tuned decoder: gate 0.03, high 0.30, low 0.70, switch 0.10, min length 4.
+Stage 0 saves 4.4% of negative videos. Tuning all eleven models on the cached
+out-of-fold probabilities takes 3.5 s for the meta model and about 3 s per
+single engine; `train.py --refresh-meta` rebuilds only the meta layer in 71 s.
+
+Latency after warm-up: 0.16 s for a 4 s clip, 0.40 s for a 20 s clip, 3.43 s
+for a 305 s clip. At the 45 s median video that is about 0.9 s per video, or
+23 min for 1,555 videos. `model.joblib` is 12.4 MB and `redhanded_engine.pt` is
+5.9 MB, 17.4 MB together, and `predict.py` still runs fully offline.
+
+### Limits
+
+- The vision net alone scores 0.0623 out-of-fold; it adds little beyond the
+  tabular engines and only covers the 824 videos with cached thumbnails.
+- Truncation at 300 s stays for training. `predict.py` scores full videos.
+- The decoder grid is tuned on out-of-fold data, so the reported 0.5003 is an
+  estimate, not a holdout score.
