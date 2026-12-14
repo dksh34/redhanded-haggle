@@ -249,3 +249,54 @@ forced open, so 1,555 videos need about 0.9 min of compute after download.
   MobileNet-embedding pipeline on a different sample. The neural branch loses
   to the tabular expert on 125 positive videos (tuned `alpha` is 0.0), so the
   visual models need more positive data before they add score.
+
+## 2026-12-14 polite downloader, temporal context, stacked expert
+
+### What changed
+
+- `engine/stream.py`: 6 workers by default, `(10, 60)` timeout, browser
+  `User-Agent`, `Retry-After` handling on `429`/`503` with 1/2/4/8 s jittered
+  backoff, and payloads written to `<path>.part` before the rename.
+- `engine/color_light.py` + `extract_features.py`: rolling 5 s and 15 s means
+  and spreads of motion, spatial sparsity and center-vs-border ratio, plus
+  within-video brightness and saturation offsets (median-subtracted) with their
+  own 5 s and 15 s rolls. Feature count 16 -> 38.
+- `train.py`: 10 epochs with a cosine LR schedule, neural out-of-fold
+  probabilities (with 3 s and 9 s rolls) as expert features, `oof_cache.pkl`
+  for tuning, and a 5-model neural ensemble deployed from the folds.
+- `engine/decoder.py`: `score_grid` scores every parameter combination in one
+  compiled pass, which removes the Python sweep.
+
+### Measured results
+
+| item | value |
+|---|---:|
+| videos extracted from the live host | 1,500 (811 positive, 689 negative) |
+| people covered | 424 of 424 |
+| download success rate | 100.0% (1,500 ok, 0 failed) |
+| extraction speed, 6 workers | 0.24 videos/sec (6,317 s total) |
+| rows cached | 107,752 |
+| videos with screen thumbnails (400 MB budget) | 856 |
+| 5-fold `competition_f1` out of fold | 0.4604 |
+| decoder sweep on `oof_cache.pkl` (1,452 videos, 72 combinations) | 0.24 s |
+| Stage 0 compute savings | 6.6% of negative videos |
+| fold training time | about 510 s per fold |
+| bundle size `model.joblib` + `redhanded_engine.pt` | 11.14 MB |
+
+Tuned values: gate 0.05, high 0.50, low 0.40, switch 0.50, min_len 1.
+
+Stress tests: a 4 s clip returns segments in 0.25 s, a 305 s clip in 2.41 s,
+a 20 s clip in 0.10 s, and a corrupt file returns `[]` in 0.00 s. Fifty
+videos cost 0.10 s/video, so 1,555 videos need about 2.6 min of compute after
+download.
+
+### Limits
+
+- `catboost` is still not installable here, so the expert is LightGBM only.
+- Screen thumbnails are capped at 400 MB on disk, so the neural models train
+  on 824 videos while the expert uses all 1,452 usable videos with a zero
+  filled neural feature where thumbnails are missing.
+- Videos longer than 300 s are cut to 300 s for training and scoring, while
+  `predict.py` still scores the full video.
+- Memory stayed near 1.4 GB during training; screen tensors are now built per
+  window and thumbnails are memory mapped.

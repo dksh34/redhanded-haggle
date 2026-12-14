@@ -16,3 +16,5 @@ __pycache__/
 *.pkl
 *.parquet
 oof_cache.pkl
+*.npy
+screen_cache.pkl*
