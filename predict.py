@@ -1,4 +1,4 @@
-"""Offline prediction for the RedHanded engine."""
+"""Offline prediction for the RedHanded 10-engine ensemble."""
 
 import argparse
 import json
@@ -11,12 +11,14 @@ import numpy as np
 import torch
 
 from engine.decoder import decode_segments
+from engine.ensemble10 import meta_matrix
 from engine.router import video_summary
 from engine.screen_net import ScreenNet
 from engine.temporal_net import TemporalFlowNet
 from extract_features import (
     FEATURE_COLS,
     TEMPORAL_COLS,
+    enrich_context,
     extract_video_features,
     screen_tensor,
     stack_matrix,
@@ -26,7 +28,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKPOINT_PATH = os.path.join(BASE_DIR, "model.joblib")
 
 
-def _build_ensemble(bundle):
+def _build_vision_ensemble(bundle):
     ensemble = []
     for screen_state, temporal_state in zip(
         bundle["screen_states"], bundle["temporal_states"]
@@ -50,7 +52,7 @@ def _load_bundle(path):
         return None
     try:
         bundle = joblib.load(path)
-        bundle["_ensemble"] = _build_ensemble(bundle)
+        bundle["_vision"] = _build_vision_ensemble(bundle)
         return bundle
     except Exception as exc:
         print("WARNING: checkpoint unusable (%s)" % exc, file=sys.stderr)
@@ -60,7 +62,7 @@ def _load_bundle(path):
 _BUNDLE = _load_bundle(CHECKPOINT_PATH)
 
 
-def _neural_probabilities(screens, tabular):
+def _vision_probabilities(screens, tabular):
     scalar_dim = int(_BUNDLE["scalar_dim"])
     temporal_dim = int(_BUNDLE["temporal_dim"])
     tensor = torch.from_numpy(screens).unsqueeze(0)
@@ -72,19 +74,23 @@ def _neural_probabilities(screens, tabular):
     ).unsqueeze(0)
     total = np.zeros(steps, dtype=np.float32)
     with torch.no_grad():
-        for screen_net, temporal_net in _BUNDLE["_ensemble"]:
+        for screen_net, temporal_net in _BUNDLE["_vision"]:
             embeddings = screen_net(flat).unsqueeze(0)
             logits = temporal_net(embeddings, scalars, temporal)
             total += torch.sigmoid(logits).squeeze(0).numpy().astype(np.float32)
-    return total / max(len(_BUNDLE["_ensemble"]), 1)
+    return total / max(len(_BUNDLE["_vision"]), 1)
 
 
-def _expert_probabilities(rows):
-    probability = _BUNDLE["lgbm"].predict_proba(rows)[:, 1]
-    cat = _BUNDLE.get("catboost")
-    if cat is not None:
-        probability = 0.5 * probability + 0.5 * cat.predict_proba(rows)[:, 1]
-    return probability.astype(np.float32)
+def _engine_probabilities(rows):
+    return _BUNDLE["engines"].predict(rows)
+
+
+def _meta_probabilities(engines, vision):
+    offsets = np.asarray([0, int(engines.shape[0])], dtype=np.int64)
+    features = meta_matrix(
+        engines, vision, _BUNDLE["engine_weights"], offsets
+    )
+    return _BUNDLE["meta"].predict_proba(features)[:, 1]
 
 
 def _gate_probability(summary):
@@ -107,6 +113,7 @@ def predict(video_path, duration=None):
         return []
     if frame is None or frame.empty:
         return []
+    frame = enrich_context(frame)
 
     effective_duration = float(frame["duration"].iloc[0])
     if effective_duration <= 0:
@@ -122,10 +129,11 @@ def predict(video_path, duration=None):
         return []
 
     screens = screen_tensor(thumbs)
-    neural = _neural_probabilities(screens, tabular)
-    expert = _expert_probabilities(stack_matrix(tabular, neural))
+    vision = _vision_probabilities(screens, tabular)
+    engines = _engine_probabilities(stack_matrix(tabular, vision))
+    probability = _meta_probabilities(engines, vision)
     return decode_segments(
-        expert,
+        probability,
         (
             _BUNDLE["high_thresh"],
             _BUNDLE["low_thresh"],

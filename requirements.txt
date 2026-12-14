@@ -13,3 +13,5 @@ pytest==9.0.2
 opencv-python-headless==5.1.0.95
 requests==2.34.2
 pillow==13.0.0
+xgboost==3.4.1
+catboost==1.2.10

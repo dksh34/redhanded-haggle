@@ -62,3 +62,32 @@ def test_corrupted_video_graceful():
         assert elapsed < 5.0
     finally:
         os.remove(path)
+
+
+def test_ensemble10_stack_and_meta():
+    from engine.ensemble10 import (
+        MetaAmplifier,
+        ResTabNetClassifier,
+        TABULAR_ENGINE_NAMES,
+        engine_weights,
+        meta_matrix,
+    )
+
+    rng = np.random.RandomState(0)
+    labels = (rng.rand(240) > 0.6).astype(np.int32)
+    probabilities = rng.rand(240, len(TABULAR_ENGINE_NAMES)).astype(np.float32)
+    weights = engine_weights(probabilities, labels)
+    assert abs(float(weights.sum()) - 1.0) < 1e-6
+    features = meta_matrix(
+        probabilities,
+        rng.rand(240),
+        weights,
+        np.asarray([0, 120, 240], dtype=np.int64),
+    )
+    assert features.shape == (240, len(TABULAR_ENGINE_NAMES) + 11)
+    amplifier = MetaAmplifier(threads=1).fit(features, labels)
+    blended = amplifier.predict_proba(features)[:, 1]
+    assert blended.shape == (240,)
+    assert float(blended.min()) >= 0.0 and float(blended.max()) <= 1.0
+    net = ResTabNetClassifier(epochs=1, threads=1).fit(features, labels)
+    assert net.predict_proba(features).shape == (240, 2)
