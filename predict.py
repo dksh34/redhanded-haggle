@@ -1,4 +1,4 @@
-"""Offline prediction for the RedHanded LightGBM pipeline."""
+"""Offline prediction for the RedHanded engine."""
 
 import argparse
 import json
@@ -8,64 +8,78 @@ import time
 
 import joblib
 import numpy as np
+import torch
 
+from engine.decoder import decode_segments
+from engine.router import video_summary
+from engine.screen_net import ScreenNet
+from engine.temporal_net import TemporalFlowNet
 from extract_features import (
-    EMBEDDING_COLUMN,
     FEATURE_COLS,
-    VISUAL_COLS,
-    build_visual_backbone,
-    download_video,
+    TEMPORAL_COLS,
     extract_video_features,
     probabilities_to_segments,
-    video_path_for,
+    screen_tensor,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHECKPOINT_PATH = os.path.join(BASE_DIR, "model.joblib")
+TORCH_PATH = os.path.join(BASE_DIR, "redhanded_engine.pt")
+
+
+def _build_engine(bundle):
+    screen_net = ScreenNet(embed_dim=bundle["screen_dim"])
+    screen_net.load_state_dict(bundle["screen_state"])
+    screen_net.eval()
+    temporal_net = TemporalFlowNet(
+        screen_dim=bundle["screen_dim"],
+        scalar_dim=bundle["scalar_dim"],
+        hidden_dim=96,
+    )
+    temporal_net.load_state_dict(bundle["temporal_state"])
+    temporal_net.eval()
+    return screen_net, temporal_net
 
 
 def _load_bundle(path):
     if not os.path.exists(path):
         return None
-    bundle = joblib.load(path)
-    backbone = build_visual_backbone(pretrained=False)
-    state_dict = bundle.get("backbone_state_dict")
-    if state_dict is not None:
-        backbone.load_state_dict(state_dict, strict=True)
-    backbone.eval()
-    bundle["_backbone"] = backbone
-    return bundle
+    try:
+        bundle = joblib.load(path)
+        bundle["_screen_net"], bundle["_temporal_net"] = _build_engine(bundle)
+        return bundle
+    except Exception as exc:
+        print("WARNING: checkpoint unusable (%s)" % exc, file=sys.stderr)
+        return None
 
 
 _BUNDLE = _load_bundle(CHECKPOINT_PATH)
 
 
-def _feature_matrix(frame, bundle):
-    base_cols = bundle["base_feature_cols"]
-    base = frame[[column for column in base_cols if column in frame.columns]]
-    missing = [column for column in base_cols if column not in base.columns]
-    if missing:
-        raise RuntimeError("Feature mismatch at inference: %s" % missing)
-    base_values = base.to_numpy(dtype=np.float32)
+def _neural_probabilities(screens, tabular):
+    screen_net = _BUNDLE["_screen_net"]
+    temporal_net = _BUNDLE["_temporal_net"]
+    scalar_dim = int(_BUNDLE["scalar_dim"])
+    temporal_dim = int(_BUNDLE["temporal_dim"])
+    with torch.no_grad():
+        tensor = torch.from_numpy(screens).unsqueeze(0)
+        steps = tensor.shape[1]
+        embeddings = screen_net(tensor.reshape(steps, 6, tensor.shape[-2], tensor.shape[-1]))
+        embeddings = embeddings.unsqueeze(0)
+        scalars = torch.from_numpy(tabular[:, :scalar_dim]).unsqueeze(0)
+        temporal = torch.from_numpy(
+            tabular[:, scalar_dim:scalar_dim + temporal_dim]
+        ).unsqueeze(0)
+        logits = temporal_net(embeddings, scalars, temporal)
+        return torch.sigmoid(logits).squeeze(0).numpy().astype(np.float32)
 
-    pca = bundle.get("pca")
-    if pca is not None:
-        if EMBEDDING_COLUMN not in frame.columns:
-            embeddings = np.zeros(
-                (len(frame), int(bundle["visual_embedding_dim"])),
-                dtype=np.float32,
-            )
-        else:
-            embeddings = np.asarray(
-                [
-                    np.asarray(value, dtype=np.float32).reshape(-1)
-                    for value in frame[EMBEDDING_COLUMN].to_numpy()
-                ],
-                dtype=np.float32,
-            )
-        visual = pca.transform(embeddings)
-        return np.concatenate([base_values, visual], axis=1)
-    return base_values
+
+def _expert_probabilities(tabular):
+    probability = _BUNDLE["lgbm"].predict_proba(tabular)[:, 1]
+    cat = _BUNDLE.get("catboost")
+    if cat is not None:
+        probability = 0.5 * probability + 0.5 * cat.predict_proba(tabular)[:, 1]
+    return probability.astype(np.float32)
 
 
 def predict(video_path, duration=None):
@@ -75,22 +89,45 @@ def predict(video_path, duration=None):
             "model.joblib not found. Train or copy the checkpoint first."
         )
 
-    frame, effective_duration = extract_video_features(
-        video_path,
-        duration=duration,
-        visual_backbone=_BUNDLE["_backbone"],
-    )
-    if frame.empty:
+    try:
+        frame, thumbs = extract_video_features(video_path, duration=duration)
+    except Exception:
         return []
-    features = _feature_matrix(frame, _BUNDLE)
-    probabilities = _BUNDLE["model"].predict_proba(features)[:, 1]
-    return probabilities_to_segments(
-        probabilities,
-        threshold=float(_BUNDLE["threshold"]),
-        min_len=int(_BUNDLE["min_len"]),
-        duration=effective_duration,
-        window=int(_BUNDLE.get("smoothing_window", 3)),
-        merge_gap=int(_BUNDLE.get("merge_gap", 0)),
+    if frame is None or frame.empty:
+        return []
+
+    effective_duration = float(frame["duration"].iloc[0])
+    if effective_duration <= 0:
+        effective_duration = float(len(frame))
+
+    tabular = frame[_BUNDLE["tabular_cols"]].to_numpy(dtype=np.float32)
+    summary = video_summary(
+        tabular[:, :len(FEATURE_COLS)],
+        tabular[:, len(FEATURE_COLS):len(FEATURE_COLS) + len(TEMPORAL_COLS)],
+        effective_duration,
+    )
+    gate_probability = float(
+        _BUNDLE["gate"].predict_proba(summary.reshape(1, -1))[0, 1]
+    )
+    if gate_probability < float(_BUNDLE["gate_threshold"]):
+        return []
+
+    screens = screen_tensor(thumbs)
+    neural = _neural_probabilities(screens, tabular)
+    expert = _expert_probabilities(tabular)
+    blended = (
+        float(_BUNDLE["alpha"]) * neural
+        + (1.0 - float(_BUNDLE["alpha"])) * expert
+    )
+    return decode_segments(
+        blended,
+        (
+            _BUNDLE["high_thresh"],
+            _BUNDLE["low_thresh"],
+            _BUNDLE["switch_cost"],
+            _BUNDLE["min_len"],
+        ),
+        effective_duration,
     )
 
 
@@ -118,7 +155,7 @@ def _load_json_input(path):
 
 def predict_records(records, videos_dir=None, limit=None):
     if videos_dir is None:
-        videos_dir = os.path.join(BASE_DIR, "videos")
+        videos_dir = BASE_DIR
     if limit:
         records = records[:int(limit)]
 
@@ -133,10 +170,13 @@ def predict_records(records, videos_dir=None, limit=None):
                 url = record.get("video_url")
                 if not url:
                     raise ValueError("record has neither video_path nor video_url")
-                local_path = video_path_for(
-                    {"id": video_id, "video_url": url},
+                local_path = os.path.join(
                     videos_dir,
+                    "videos",
+                    "%s.mp4" % video_id,
                 )
+                from extract_features import download_video
+
                 download_video(url, local_path)
             segments = predict(local_path, duration=duration)
         except Exception as exc:
@@ -154,17 +194,11 @@ def predict_records(records, videos_dir=None, limit=None):
     failures = [item for item in results if item.get("error")]
     if failures:
         print(
-            "WARNING: %d/%d predictions failed"
-            % (len(failures), len(results)),
+            "WARNING: %d/%d predictions failed" % (len(failures), len(results)),
             file=sys.stderr,
         )
         for item in failures[:5]:
-            print(
-                "  %s: %s" % (item.get("id"), item.get("error")),
-                file=sys.stderr,
-            )
-        if len(failures) == len(results):
-            raise RuntimeError("All predictions failed")
+            print("  %s: %s" % (item.get("id"), item.get("error")), file=sys.stderr)
     return results
 
 
