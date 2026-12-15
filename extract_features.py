@@ -427,6 +427,18 @@ def embedding_context(embeddings):
     return np.concatenate([drift, velocity.reshape(-1, 1)], axis=1)
 
 
+def _atomic_pickle(path, payload, is_frame=False):
+    tmp = path + ".part"
+    if is_frame:
+        payload.to_pickle(tmp)
+    else:
+        with open(tmp, "wb") as handle:
+            pickle.dump(payload, handle, protocol=4)
+    with open(tmp, "rb") as handle:
+        handle.flush()
+    os.replace(tmp, path)
+
+
 def video_features(rgb_frames, duration, embedder=None):
     """Build the per-second feature table, thumbnails and embeddings."""
     if rgb_frames.shape[0] == 0:
@@ -479,9 +491,6 @@ def _process_record(
     worker_index=0, thread_count=1, embed_lock=None
 ):
     acquired = False
-    if embed_lock is not None:
-        embed_lock.acquire()
-        acquired = True
     torch.set_num_threads(max(1, thread_count))
     duration = safe_duration(record)
     record_id = str(record["id"])
@@ -507,8 +516,15 @@ def _process_record(
         frame_df, thumbs, embeddings = video_features(
             frames,
             duration if duration > 0 else float(frames.shape[0]),
-            embedder=embedder,
+            embedder=None,
         )
+        if acquired:
+            embed_lock.release()
+            acquired = False
+        if embed_lock is not None:
+            embed_lock.acquire()
+            acquired = True
+        embeddings = embed_frames(embedder, frames) if embedder is not None else np.zeros((len(frame_df), EMBED_DIMS), dtype=EMBED_DTYPE)
         effective = duration if duration > 0 else float(frames.shape[0])
         frame_df.insert(0, "video_id", record_id)
         frame_df.insert(1, "person", str(record.get("person", "")))
@@ -665,10 +681,14 @@ def build_features_cache(
     if local_frames:
         records = [r for r in records if str(r["id"]) in local_frames]
     cached_ids = set()
-    if os.path.exists(cache_path):
-        cached_ids = set(
-            str(v) for v in pd.read_pickle(cache_path)["video_id"].unique()
-        )
+    try:
+        if os.path.exists(cache_path):
+            cached_ids = set(
+                str(v) for v in pd.read_pickle(cache_path)["video_id"].unique()
+            )
+    except Exception:
+        cached_ids = set()
+        print("WARNING: corrupt feature cache ignored", flush=True)
     # With --extra-negatives, keep every ever-cached video AND the full
     # stratified base set (the base cache may hold only a partial run).
     if extra_negatives > 0:
@@ -698,8 +718,16 @@ def build_features_cache(
                 os.remove(path)
 
     cached = pd.DataFrame()
-    if os.path.exists(cache_path):
+    try:
         cached = pd.read_pickle(cache_path)
+    except Exception:
+        print("WARNING: feature cache unreadable; rebuild from embeddings", flush=True)
+        cached = pd.DataFrame()
+        selected_ids = set(str(record["id"]) for record in selected)
+        # Rebuild feature rows is impossible without video bytes; reset so
+        # the run re-extracts every selected video into a clean cache.
+        cached = pd.DataFrame()
+    else:
         selected_ids = set(str(record["id"]) for record in selected)
         if not cached.empty:
             cached = cached[
@@ -795,9 +823,8 @@ def build_features_cache(
             if completed % CHECKPOINT_EVERY == 0 or completed == len(pending):
                 elapsed = max(time.time() - start, 1e-6)
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-                merged.to_pickle(cache_path)
-                with open(embed_path, "wb") as handle:
-                    pickle.dump(embeddings, handle, protocol=4)
+                _atomic_pickle(cache_path, merged, is_frame=True)
+                _atomic_pickle(embed_path, embeddings)
                 if completed % SCREEN_CHECKPOINT_EVERY == 0 or completed == len(pending):
                     pass
                 print(
@@ -816,11 +843,9 @@ def build_features_cache(
                 )
 
     merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    merged.to_pickle(cache_path)
-    with open(screen_path, "wb") as handle:
-        pickle.dump(screens, handle, protocol=4)
-    with open(embed_path, "wb") as handle:
-        pickle.dump(embeddings, handle, protocol=4)
+    _atomic_pickle(cache_path, merged, is_frame=True)
+    _atomic_pickle(screen_path, screens)
+    _atomic_pickle(embed_path, embeddings)
     elapsed = max(time.time() - start, 1e-6)
     saved_videos = merged["video_id"].nunique() if not merged.empty else 0
     print(
