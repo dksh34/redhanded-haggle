@@ -10,8 +10,11 @@ import json
 import os
 import pickle
 import random
+import sys
+import threading
 import time
-from collections import OrderedDict, cycle
+from collections import OrderedDict
+from itertools import cycle
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import cv2
@@ -103,7 +106,7 @@ EMBED_SIZE = 160
 EMBED_DIMS = 1024
 EMBED_DTYPE = np.float16
 DEFAULT_WORKERS = 6
-CHECKPOINT_EVERY = 100
+CHECKPOINT_EVERY = 10
 SCREEN_CHECKPOINT_EVERY = 500
 REQUEST_TIMEOUT = (10, 60)
 DEFAULT_TOTAL_VIDEOS = 1500
@@ -473,8 +476,12 @@ def _load_local_frames(videos_dir):
 
 def _process_record(
     record, session, embedder=None, local_frames=None,
-    worker_index=0, thread_count=1
+    worker_index=0, thread_count=1, embed_lock=None
 ):
+    acquired = False
+    if embed_lock is not None:
+        embed_lock.acquire()
+        acquired = True
     torch.set_num_threads(max(1, thread_count))
     duration = safe_duration(record)
     record_id = str(record["id"])
@@ -517,6 +524,9 @@ def _process_record(
         return frame_df, thumbs, embeddings, None
     except Exception as exc:
         return None, None, None, "%s: %s" % (record_id, exc)
+    finally:
+        if acquired:
+            embed_lock.release()
 
 
 def select_stratified_records(
@@ -659,7 +669,14 @@ def build_features_cache(
         cached_ids = set(
             str(v) for v in pd.read_pickle(cache_path)["video_id"].unique()
         )
-    if extra_negatives > 0 and cached_ids:
+    # With --extra-negatives, keep every ever-cached video AND the full
+    # stratified base set (the base cache may hold only a partial run).
+    if extra_negatives > 0:
+        base = select_stratified_records(
+            records, total=total, positives=positives
+        )
+        base_ids = set(str(r["id"]) for r in base)
+        cached_ids = cached_ids | base_ids
         selected = select_extension_records(
             records, cached_ids, extra_negatives=extra_negatives
         )
@@ -699,15 +716,25 @@ def build_features_cache(
     if refresh and os.path.exists(embed_path):
         embeddings = {}
 
-    # The embedding cache decides what still needs a video download.
-    processed = set(embeddings)
-    if not cached.empty and processed:
+    # Keep cached feature rows even when embeddings lag; only embed-missing
+    # selected videos are queued, and each successful result adds its rows.
+    selected_ids = set(str(record["id"]) for record in selected)
+    processed = set(str(v) for v in embeddings) & selected_ids
+    if not cached.empty:
         cached = cached[
-            cached["video_id"].astype(str).isin(processed)
+            cached["video_id"].astype(str).isin(selected_ids)
         ].reset_index(drop=True)
+        cached_ids = set(cached["video_id"].astype(str).unique())
+        processed = cached_ids & processed
     else:
-        cached = pd.DataFrame()
-    pending = [r for r in selected if str(r["id"]) not in processed]
+        cached_ids = set()
+    embeddings = {
+        str(k): v for k, v in embeddings.items() if str(k) in selected_ids
+    }
+    pending = [
+        r for r in selected
+        if str(r["id"]) not in processed
+    ]
     print(
         "%d videos pending (resume: %d with embeddings)"
         % (len(pending), len(processed)),
@@ -729,17 +756,31 @@ def build_features_cache(
         int(np.asarray(value).nbytes) for value in screens.values()
     )
 
+    embed_lock = threading.Lock()
+    # Screen thumbnails are legacy; do not spend disk or CPU on them.
+    screens = {}
+    screen_bytes = 0
+    def _guarded(record, worker_index):
+        return _process_record(
+            record, session, embedder,
+            local_frames, worker_index, max(1, workers), embed_lock
+        ) 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(
-                _process_record, record, session, embedder,
-                local_frames, worker_index, thread_count
+                _guarded, record, worker_index
             ): record
             for record, worker_index in zip(pending, cycle(range(workers)))
         }
         for future in as_completed(futures):
             frame_df, thumbs, video_embeddings, error = future.result()
             completed += 1
+            if completed <= 5 or completed % 10 == 0:
+                print(
+                    "Done item %d id=%s ok=%s"
+                    % (completed, str(futures[future]["id"]), not error),
+                    flush=True,
+                )
             if error:
                 errors.append(error)
             elif frame_df is not None and not frame_df.empty:
@@ -750,8 +791,7 @@ def build_features_cache(
                     embeddings[frame_id] = video_embeddings
                     processed.add(frame_id)
                 if thumbs is not None and screen_bytes < SCREEN_BUDGET_MB * 1024 * 1024:
-                    screens[frame_id] = thumbs
-                    screen_bytes += int(thumbs.nbytes)
+                    pass
             if completed % CHECKPOINT_EVERY == 0 or completed == len(pending):
                 elapsed = max(time.time() - start, 1e-6)
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -759,8 +799,7 @@ def build_features_cache(
                 with open(embed_path, "wb") as handle:
                     pickle.dump(embeddings, handle, protocol=4)
                 if completed % SCREEN_CHECKPOINT_EVERY == 0 or completed == len(pending):
-                    with open(screen_path, "wb") as handle:
-                        pickle.dump(screens, handle, protocol=4)
+                    pass
                 print(
                     "Checkpoint %d/%d | %.2f videos/sec | %d rows | %d videos | %d embeddings | %.1f MB | failed %d"
                     % (
