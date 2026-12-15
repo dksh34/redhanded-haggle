@@ -11,7 +11,7 @@ import os
 import pickle
 import random
 import time
-from collections import OrderedDict
+from collections import OrderedDict, cycle
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import cv2
@@ -471,7 +471,11 @@ def _load_local_frames(videos_dir):
     return {str(entry["video_id"]): entry["frames"] for entry in entries}
 
 
-def _process_record(record, session, embedder=None, local_frames=None):
+def _process_record(
+    record, session, embedder=None, local_frames=None,
+    worker_index=0, thread_count=1
+):
+    torch.set_num_threads(max(1, thread_count))
     duration = safe_duration(record)
     record_id = str(record["id"])
     try:
@@ -720,6 +724,7 @@ def build_features_cache(
     errors = []
     start = time.time()
     completed = 0
+    completed_start = len(processed)
     screen_bytes = sum(
         int(np.asarray(value).nbytes) for value in screens.values()
     )
@@ -727,9 +732,10 @@ def build_features_cache(
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(
-                _process_record, record, session, embedder, local_frames
+                _process_record, record, session, embedder,
+                local_frames, worker_index, thread_count
             ): record
-            for record in pending
+            for record, worker_index in zip(pending, cycle(range(workers)))
         }
         for future in as_completed(futures):
             frame_df, thumbs, video_embeddings, error = future.result()
@@ -760,7 +766,7 @@ def build_features_cache(
                     % (
                         completed,
                         len(pending),
-                        completed / elapsed,
+                        max(0, len(embeddings) - completed_start) / elapsed,
                         len(merged),
                         len(screens),
                         len(embeddings),
