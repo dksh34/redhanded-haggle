@@ -358,3 +358,65 @@ for a 305 s clip. At the 45 s median video that is about 0.9 s per video, or
 - Truncation at 300 s stays for training. `predict.py` scores full videos.
 - The decoder grid is tuned on out-of-fold data, so the reported 0.5003 is an
   estimate, not a holdout score.
+
+## 2026-12-16 ensemble perfection pass
+
+### Changes
+
+- `engine/decoder.py`: the hysteresis search now skips any pair with
+  `high < low + 0.05`, so the inverted `high=0.30, low=0.70` case cannot win.
+  The search grid widens to high `0.2..0.9` and low `0.1..0.8`.
+- Engine #10 is now `VisionSequenceEngine` (`engine/ensemble10.py`): a dilated
+  `Conv1d` stack (dilations 1, 2, 4, 8, 16) plus a BiGRU over per-second
+  `mobilenetv3_small_050.lamb_in1k` embeddings (1024-d), projected by a
+  fold-fitted `PCA(24)`. Inputs also carry cosine drift at lags 1, 3, 7, L2
+  velocity and the scalar features, all scaled by a fold-fitted robust centre
+  and scale, and the logits get fold-fitted Platt calibration. Training uses
+  12 epochs with focal plus soft temporal dice loss. `ScreenNet` stays in the
+  repo but is no longer part of engine #10; 48 px thumbnails were dropped.
+- Engines #8 and #9 (`ResTabNet`, `CalibratedLinearEngine`) now use a
+  fold-fitted `RobustScaler` then `QuantileTransformer(output_distribution=
+  "normal")`; the linear engine picks `alpha = 1/C` from a small inner
+  holdout sweep over C in (0.05, 0.2, 1.0).
+- `extract_features.py`: four interaction columns (`motion * vibrant_sat_ratio`,
+  `center_border_ratio * spatial_sparsity`, `dark_ui_fraction -
+  bright_screen_fraction`, `burstiness_10s / burstiness_30s`) bring the feature
+  set to 66. Videos are decoded at 160 px; embeddings are cached in
+  `embed_cache.pkl` (gitignored).
+- Dataset: 811 positive + 2,189 negative videos across 424 people (3,000
+  total, 1:2.7). 2,952 videos survive the two-second minimum.
+- Stage 0 gate is a shallow LightGBM on video summaries. `tune_flat` only
+  accepts decoder settings whose gate skips at least 50% of negative videos.
+- Meta-amplifier defaults: 63 leaves, 700 trees, blend 0.15.
+
+### Out-of-fold results (GroupKFold by person, 5 folds, tuned on competition F1)
+
+| engine | F1 |
+|---|---:|
+| lgbm | 0.4405 |
+| lgbm_dart | 0.4414 |
+| xgboost | 0.4439 |
+| catboost | 0.4357 |
+| histgb | 0.4399 |
+| extratrees | 0.4360 |
+| randomforest | 0.4491 |
+| restabnet | 0.4188 |
+| linear | 0.4160 |
+| vision | 0.2657 |
+| **ensemble10 (meta)** | **0.4511** |
+
+Tuned decoder: gate 0.45, high 0.80, low 0.60, switch 0.00, min length 2.
+Stage 0 skips 66.9% of negative videos. The vision engine per-second AUC is
+about 0.75 on fold 1. `model.joblib` is 9.4 MB and `redhanded_engine.pt` is
+9.0 MB (18.3 MB total). Inference is about 0.67 s per video, or about 17 min
+for 1,555 videos, and works offline with `pretrained=False`.
+
+### Limits
+
+- Vision F1 (0.2657) and the boosted engines #8/#9 (~0.42) stay below the
+  0.45/0.44 targets, and the ensemble (0.4511) is lower than the earlier
+  0.5003. The negative pool grew from 689 to 2,189 videos, so all engines face
+  a harder prior; numbers from the two datasets are not comparable.
+- The decoder and the 50% skip constraint are tuned on the same out-of-fold
+  data, so 0.4511 is an estimate, not a fresh holdout score.
+- Training truncates videos at 300 s; `predict.py` scores full videos.
