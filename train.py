@@ -61,8 +61,8 @@ NEURAL_VIDEOS_PER_EPOCH = 480
 BATCH_SIZE = 8
 
 GATE_GRID = [0.03, 0.08, 0.15, 0.3, 0.45, 0.6]
-HIGH_GRID = [0.3, 0.4, 0.5, 0.6, 0.7]
-LOW_GRID = [0.3, 0.4, 0.5, 0.6, 0.7]
+HIGH_GRID = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+LOW_GRID = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
 SWITCH_GRID = [0.0, 0.1, 0.2, 0.4]
 MINLEN_GRID = [1, 2, 3, 4]
 
@@ -257,6 +257,65 @@ def neural_or_zeros(video_ids, data, probabilities):
     return result
 
 
+def fit_vision_calibrator(engine, video_ids, data, pca, norm, max_videos=300, seed=42):
+    """Fold-fitted Platt scaling on the vision logits."""
+    rng = np.random.RandomState(seed)
+    usable = [v for v in video_ids if data[v]["has_embed"]]
+    if len(usable) > max_videos:
+        usable = [usable[i] for i in rng.choice(len(usable), max_videos, replace=False)]
+    logits = []
+    labels = []
+    engine.eval()
+    with torch.no_grad():
+        for video_id in usable:
+            video = data[video_id]
+            steps = min(video["emb_steps"], MAX_EVAL_STEPS)
+            raw = np.asarray(video["embeddings"][:steps], dtype=np.float32)
+            embedded = np.asarray(pca.transform(raw), dtype=np.float32)
+            tabular = video["tabular"][:steps]
+            scalars = tabular[:, :SCALAR_DIM]
+            if norm is not None:
+                scalars = (scalars - norm[0]) / norm[1]
+            temporal = np.concatenate(
+                [
+                    tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM],
+                    video["drift"][:steps],
+                ],
+                axis=1,
+            )
+            batch = [
+                (
+                    torch.from_numpy(embedded),
+                    torch.from_numpy(np.ascontiguousarray(scalars)),
+                    torch.from_numpy(np.ascontiguousarray(temporal)),
+                    torch.zeros(steps),
+                )
+            ]
+            embed_t, scalars_t, temporal_t, _, mask_t = collate(batch)
+            output = engine(embed_t, scalars_t, temporal_t, mask=mask_t)
+            logits.append(output[0, :steps].numpy().astype(np.float32))
+            labels.append(video["labels"][:steps])
+    if not logits:
+        return None
+    x = np.concatenate(logits).reshape(-1, 1)
+    y = (np.concatenate(labels) > 0.5).astype(np.int32)
+    if y.min() == y.max():
+        return None
+    from sklearn.linear_model import LogisticRegression
+
+    model = LogisticRegression(alpha=1.0, max_iter=500, solver="lbfgs")
+    model.fit(x, y)
+    return (float(model.coef_[0, 0]), float(model.intercept_[0]))
+
+
+def apply_calibrator(values, calibrator):
+    if calibrator is None:
+        return values
+    slope, intercept = calibrator
+    z = np.clip(values * slope + intercept, -30.0, 30.0)
+    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+
 def train_vision(train_ids, data, pca, epochs=12, seed=42, norm=None):
     torch.manual_seed(seed)
     engine = VisionSequenceEngine(
@@ -305,7 +364,9 @@ def train_vision(train_ids, data, pca, epochs=12, seed=42, norm=None):
     return engine
 
 
-def predict_vision(engines, video_ids, data, pca, batch_size=2, norm=None):
+def predict_vision(
+    engines, video_ids, data, pca, batch_size=2, norm=None, calibrators=None
+):
     """Mean probability over every member of the vision ensemble."""
     key = neural_video_ids(list(video_ids), data)
     probabilities = {}
@@ -351,7 +412,17 @@ def predict_vision(engines, video_ids, data, pca, batch_size=2, norm=None):
                     )
                 embed, scalars, temporal, labels, mask = collate(batch)
                 logits = engine(embed, scalars, temporal, mask=mask)
-                probs = torch.sigmoid(logits).numpy()
+                raw_logits = logits.numpy()
+                if calibrators is not None:
+                    calibrator = calibrators[engines.index(engine)] if engine in engines else None
+                    if calibrator is not None:
+                        slope, intercept = calibrator
+                        z = np.clip(raw_logits * slope + intercept, -30.0, 30.0)
+                        probs = 1.0 / (1.0 + np.exp(-z))
+                    else:
+                        probs = torch.sigmoid(logits).numpy()
+                else:
+                    probs = torch.sigmoid(logits).numpy()
                 for index, video_id in enumerate(chunk):
                     steps = int(
                         min(
@@ -570,6 +641,7 @@ def train(args):
     vision_engines = []
     pcas = []
     norms = []
+    calibrators = []
     gates = []
     fold_rows = []
     engine_seconds = {}
@@ -599,13 +671,22 @@ def train(args):
             train_ids, data, pca, epochs=args.epochs, seed=args.seed + fold,
             norm=norm,
         )
+        calibrator = fit_vision_calibrator(
+            engine, train_ids, data, pca, norm, seed=args.seed + fold
+        )
         neural_train = neural_or_zeros(
             train_ids, data,
-            predict_vision([engine], train_ids, data, pca, norm=norm)
+            predict_vision(
+                [engine], train_ids, data, pca, norm=norm,
+                calibrators=[calibrator],
+            )
         )
         neural_valid = neural_or_zeros(
             valid_ids, data,
-            predict_vision([engine], valid_ids, data, pca, norm=norm)
+            predict_vision(
+                [engine], valid_ids, data, pca, norm=norm,
+                calibrators=[calibrator],
+            )
         )
         print("  vision engine trained in %.1f s" % (time.time() - fold_started), flush=True)
         rows_train, labels_train = stack_rows(train_ids, data, neural_train)
@@ -632,6 +713,7 @@ def train(args):
         vision_engines.append(engine)
         pcas.append(pca)
         norms.append(norm)
+        calibrators.append(calibrator)
         gates.append(gate)
         fold_rows.append(
             {
@@ -756,6 +838,7 @@ def train(args):
             "pca_components": pcas[0].components_,
             "scalar_center": norms[0][0],
             "scalar_scale": norms[0][1],
+            "calibrators": calibrators,
             "backbone": backbone.state_dict(),
             "embed_model": EMBED_MODEL,
             "vision_dim": VISION_DIM,
