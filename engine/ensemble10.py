@@ -529,8 +529,8 @@ def meta_matrix(probabilities, vision, weights, offsets, ranks=True):
 class MetaAmplifier:
     """Regularised level-2 blend of a linear and a shallow boosted model."""
 
-    def __init__(self, seed=42, threads=6, blend=0.15, estimators=420,
-                 leaves=31, min_child_samples=40, learning_rate=0.05,
+    def __init__(self, seed=42, threads=6, blend=0.15, estimators=700,
+                 leaves=63, min_child_samples=40, learning_rate=0.05,
                  reg_lambda=1.0):
         self.seed = seed
         self.threads = threads
