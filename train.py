@@ -42,6 +42,7 @@ from extract_features import (
     EMBED_DIMS,
     EMBED_MODEL,
     FEATURE_COLS,
+    build_embedder,
     STACK_EXTRA_COLS,
     TEMPORAL_COLS,
     embedding_context,
@@ -164,12 +165,33 @@ def fit_pca(video_ids, data, components=24, max_videos=240, seed=42):
     return model
 
 
+def fit_scalar_norm(video_ids, data, max_videos=500, seed=42):
+    """Fold-fitted robust centre and scale for the scalar inputs."""
+    rng = np.random.RandomState(seed)
+    usable = [v for v in video_ids if data[v]["has_embed"]]
+    if len(usable) > max_videos:
+        usable = [
+            usable[index]
+            for index in rng.choice(len(usable), max_videos, replace=False)
+        ]
+    rows = np.concatenate(
+        [data[v]["tabular"][:MAX_EVAL_STEPS, :SCALAR_DIM] for v in usable], axis=0
+    )
+    center = np.median(rows, axis=0).astype(np.float32)
+    spread = (
+        np.percentile(rows, 95, axis=0) - np.percentile(rows, 5, axis=0)
+    ) / 3.29
+    scale = np.maximum(spread, 1e-3).astype(np.float32)
+    return center, scale
+
+
 class SequenceDataset(Dataset):
-    def __init__(self, video_ids, data, pca, window=None, seed=0):
+    def __init__(self, video_ids, data, pca, window=None, seed=0, norm=None):
         self.video_ids = list(video_ids)
         self.data = data
         self.pca = pca
         self.window = window
+        self.norm = norm
         self.rng = np.random.RandomState(seed)
 
     def __len__(self):
@@ -187,6 +209,8 @@ class SequenceDataset(Dataset):
         embedded = np.asarray(self.pca.transform(raw), dtype=np.float32)
         tabular = video["tabular"][start:stop]
         scalars = tabular[:, :SCALAR_DIM]
+        if self.norm is not None:
+            scalars = (scalars - self.norm[0]) / self.norm[1]
         temporal = np.concatenate(
             [tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM], video["drift"][start:stop]],
             axis=1,
@@ -233,7 +257,7 @@ def neural_or_zeros(video_ids, data, probabilities):
     return result
 
 
-def train_vision(train_ids, data, pca, epochs=12, seed=42):
+def train_vision(train_ids, data, pca, epochs=12, seed=42, norm=None):
     torch.manual_seed(seed)
     engine = VisionSequenceEngine(
         embed_dim=VISION_DIM,
@@ -258,7 +282,7 @@ def train_vision(train_ids, data, pca, epochs=12, seed=42):
         else:
             subset = ids
         dataset = SequenceDataset(
-            subset, data, pca, window=WINDOW, seed=seed + epoch
+            subset, data, pca, window=WINDOW, seed=seed + epoch, norm=norm
         )
         loader = DataLoader(
             dataset,
@@ -281,7 +305,7 @@ def train_vision(train_ids, data, pca, epochs=12, seed=42):
     return engine
 
 
-def predict_vision(engines, video_ids, data, pca, batch_size=2):
+def predict_vision(engines, video_ids, data, pca, batch_size=2, norm=None):
     """Mean probability over every member of the vision ensemble."""
     key = neural_video_ids(list(video_ids), data)
     probabilities = {}
@@ -308,6 +332,8 @@ def predict_vision(engines, video_ids, data, pca, batch_size=2):
                     )
                     tabular = video["tabular"][:steps]
                     scalars = tabular[:, :SCALAR_DIM]
+                    if norm is not None:
+                        scalars = (scalars - norm[0]) / norm[1]
                     temporal = np.concatenate(
                         [
                             tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM],
@@ -543,6 +569,7 @@ def train(args):
     oof = {}
     vision_engines = []
     pcas = []
+    norms = []
     gates = []
     fold_rows = []
     engine_seconds = {}
@@ -567,14 +594,18 @@ def train(args):
         pca = fit_pca(
             train_ids, data, components=VISION_DIM, seed=args.seed + fold
         )
+        norm = fit_scalar_norm(train_ids, data, seed=args.seed + fold)
         engine = train_vision(
-            train_ids, data, pca, epochs=args.epochs, seed=args.seed + fold
+            train_ids, data, pca, epochs=args.epochs, seed=args.seed + fold,
+            norm=norm,
         )
         neural_train = neural_or_zeros(
-            train_ids, data, predict_vision([engine], train_ids, data, pca)
+            train_ids, data,
+            predict_vision([engine], train_ids, data, pca, norm=norm)
         )
         neural_valid = neural_or_zeros(
-            valid_ids, data, predict_vision([engine], valid_ids, data, pca)
+            valid_ids, data,
+            predict_vision([engine], valid_ids, data, pca, norm=norm)
         )
         print("  vision engine trained in %.1f s" % (time.time() - fold_started), flush=True)
         rows_train, labels_train = stack_rows(train_ids, data, neural_train)
@@ -600,6 +631,7 @@ def train(args):
             )
         vision_engines.append(engine)
         pcas.append(pca)
+        norms.append(norm)
         gates.append(gate)
         fold_rows.append(
             {
@@ -722,6 +754,8 @@ def train(args):
             "vision_states": [net.state_dict() for net in vision_engines],
             "pca_mean": pcas[0].mean_,
             "pca_components": pcas[0].components_,
+            "scalar_center": norms[0][0],
+            "scalar_scale": norms[0][1],
             "backbone": backbone.state_dict(),
             "embed_model": EMBED_MODEL,
             "vision_dim": VISION_DIM,
