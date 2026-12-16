@@ -71,6 +71,7 @@ def _load_checkpoints():
         bundle["_backbone"] = backbone
         bundle["_scalar_center"] = payload.get("scalar_center")
         bundle["_scalar_scale"] = payload.get("scalar_scale")
+        bundle["_calibrators"] = payload.get("calibrators") or []
         return bundle
     except Exception as exc:
         print("WARNING: checkpoint unusable (%s)" % exc, file=sys.stderr)
@@ -98,10 +99,17 @@ def _vision_probabilities(embeddings, tabular):
     ).unsqueeze(0)
     embed = torch.from_numpy(projected.astype(np.float32)).unsqueeze(0)
     total = np.zeros(embed.shape[1], dtype=np.float32)
+    calibrators = _BUNDLE.get("_calibrators") or []
     with torch.no_grad():
-        for engine in _BUNDLE["_vision"]:
-            logits = engine(embed, scalars, temporal)
-            total += torch.sigmoid(logits).squeeze(0).numpy().astype(np.float32)
+        for index, engine in enumerate(_BUNDLE["_vision"]):
+            raw = engine(embed, scalars, temporal).squeeze(0).numpy()
+            if index < len(calibrators) and calibrators[index] is not None:
+                slope, intercept = calibrators[index]
+                z = np.clip(raw * slope + intercept, -30.0, 30.0)
+                probs = 1.0 / (1.0 + np.exp(-z))
+            else:
+                probs = 1.0 / (1.0 + np.exp(-np.clip(raw, -30.0, 30.0)))
+            total += probs.astype(np.float32)
     return total / max(len(_BUNDLE["_vision"]), 1)
 
 
