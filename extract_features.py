@@ -692,13 +692,14 @@ def build_features_cache(
     # With --extra-negatives, keep every ever-cached video AND the full
     # stratified base set (the base cache may hold only a partial run).
     if extra_negatives > 0:
+        # Deterministic set: the stratified base plus a fixed negative
+        # extension. Re-running resumes the same set, never grows it.
         base = select_stratified_records(
             records, total=total, positives=positives
         )
         base_ids = set(str(r["id"]) for r in base)
-        cached_ids = cached_ids | base_ids
         selected = select_extension_records(
-            records, cached_ids, extra_negatives=extra_negatives
+            records, base_ids, extra_negatives=extra_negatives
         )
     else:
         selected = select_stratified_records(
