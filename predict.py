@@ -69,6 +69,8 @@ def _load_checkpoints():
         bundle["_pca"] = pca
         bundle["_vision"] = engines
         bundle["_backbone"] = backbone
+        bundle["_scalar_center"] = payload.get("scalar_center")
+        bundle["_scalar_scale"] = payload.get("scalar_scale")
         return bundle
     except Exception as exc:
         print("WARNING: checkpoint unusable (%s)" % exc, file=sys.stderr)
@@ -83,7 +85,12 @@ def _vision_probabilities(embeddings, tabular):
     temporal_dim = int(_BUNDLE["temporal_dim"])
     projected = _BUNDLE["_pca"].transform(embeddings)
     drift = embedding_context(embeddings)
-    scalars = torch.from_numpy(tabular[:, :scalar_dim]).unsqueeze(0)
+    raw_scalars = tabular[:, :scalar_dim].astype(np.float32)
+    center = _BUNDLE["_scalar_center"]
+    scale = _BUNDLE["_scalar_scale"]
+    if center is not None and scale is not None:
+        raw_scalars = (raw_scalars - center) / scale
+    scalars = torch.from_numpy(raw_scalars).unsqueeze(0)
     temporal = torch.from_numpy(
         np.concatenate(
             [tabular[:, scalar_dim:scalar_dim + temporal_dim], drift], axis=1
