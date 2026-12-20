@@ -8,7 +8,7 @@ import os
 
 import numpy as np
 
-from handy_mechanics.decoding import ProbabilityCalibrator, decode_semi_markov
+from handy_mechanics.decoding import ProbabilityCalibrator, decode_threshold
 from handy_mechanics.deconstructor import (
     CanonicalWorkspaceRemaker,
     StructuralTrackDecomposer,
@@ -396,20 +396,10 @@ class HandyMechanicsPipeline:
         duration = float(record.get("duration", 0.0))
         if duration <= 0 and len(record.get("features", [])) > 0:
             duration = float(len(record["features"]))
-        if (
-            gate_probability is not None
-            and float(gate_probability) < self.gate_threshold
-        ):
-            return [], np.zeros(0, dtype=np.float32)
         probability = self.predict_probability(record)
-        segments = decode_semi_markov(
-            probability,
-            self.decoder_params,
-            duration,
-            gate_probability=gate_probability,
-            gate_threshold=self.gate_threshold,
-            smooth=self.smooth,
-            snap=self.snap,
+        threshold = float(self.handy.get("simple_threshold", 0.10))
+        segments = decode_threshold(
+            probability, duration, threshold=threshold, min_len=2
         )
         return segments, probability
 

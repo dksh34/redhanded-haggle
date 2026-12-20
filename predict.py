@@ -5,7 +5,7 @@ Default usage (Haggle style):
 
 Reads ``test/videos.csv`` (located next to this file or in the CWD), uses
 ``test/embeddings.npz`` and ``test/frames/`` when present, and writes
-``predictions.csv`` next to this file with columns ``video_id,segments``.
+``predictions.csv`` next to this file with columns ``id,start,end``.
 
 Optional single-video testing:
     python predict.py --video path/to/video.mp4 --duration 45
@@ -126,8 +126,10 @@ def read_videos_csv(path):
         fieldnames, ["video_path", "path", "local_path", "file_path"]
     )
     url_col = _find_column(fieldnames, ["video_url", "url"])
-    filename_col = _find_column(
-        fieldnames, ["filename", "file_name", "file", "name"]
+    filename_col = _find_column(fieldnames, ["filename", "file_name", "file", "name"])
+    frame_col = _find_column(
+        fieldnames,
+        ["frame_path", "frames_path", "frames", "frames_dir", "frame_dir"],
     )
     records = []
     for index, row in enumerate(rows):
@@ -160,6 +162,7 @@ def read_videos_csv(path):
                 "duration": duration,
                 "video_path": row.get(path_col) if path_col else None,
                 "video_url": row.get(url_col) if url_col else None,
+                "frames_path": row.get(frame_col) if frame_col else None,
             }
         )
     return records
@@ -271,46 +274,233 @@ def _frames_from_video(path, duration=None):
     return np.asarray(frames, dtype=np.uint8)
 
 
-def load_frames(test_dir, video_id, raw_id, stem, duration=None,
-                filename="", file_stem=""):
-    if test_dir:
-        frames_root = os.path.join(test_dir, "frames")
-        if os.path.isdir(frames_root):
-            for candidate in (video_id, raw_id, stem, filename, file_stem):
-                if not candidate:
-                    continue
-                directory = os.path.join(frames_root, candidate)
-                if os.path.isdir(directory):
-                    frames = _frames_from_directory(directory)
+def _normalize_frames(value):
+    try:
+        array = np.asarray(value)
+    except Exception:
+        return None
+    if array.dtype == object or array.size == 0:
+        return None
+    if array.ndim == 3 and array.shape[-1] in (1, 3, 4):
+        array = array.reshape(1, array.shape[0], array.shape[1], array.shape[2])
+    if array.ndim == 3:
+        array = np.repeat(array[:, :, :, None], 3, axis=-1)
+    if array.ndim != 4:
+        return None
+    if array.shape[-1] == 1:
+        array = np.repeat(array, 3, axis=-1)
+    elif array.shape[-1] >= 4:
+        array = array[:, :, :, :3]
+    elif array.shape[-1] == 2:
+        return None
+    if array.dtype.kind == "f":
+        if float(np.nanmax(array)) <= 1.0:
+            array = array * 255.0
+        array = np.nan_to_num(array, nan=0.0, posinf=255.0, neginf=0.0)
+    array = np.clip(array, 0, 255).astype(np.uint8)
+    if array.shape[1] != FRAME_SIZE or array.shape[2] != FRAME_SIZE:
+        import cv2
+
+        array = np.stack(
+            [
+                cv2.resize(frame, (FRAME_SIZE, FRAME_SIZE), interpolation=cv2.INTER_AREA)
+                for frame in array
+            ],
+            axis=0,
+        )
+    return array
+
+
+def _archive_lookup(obj, candidates):
+    wanted = set([str(item) for item in candidates if item])
+    wanted.update(
+        [os.path.splitext(os.path.basename(item))[0] for item in list(wanted)]
+    )
+    if isinstance(obj, dict):
+        for key in obj:
+            name = str(key)
+            if name in wanted or os.path.splitext(os.path.basename(name))[0] in wanted:
+                return obj[key]
+        return None
+    if isinstance(obj, (list, tuple)):
+        for entry in obj:
+            if isinstance(entry, dict):
+                name = str(entry.get("video_id", entry.get("id", "")))
+                if name in wanted:
+                    return entry.get("frames", entry.get("frame", entry))
+        return None
+    return obj
+
+
+def _frames_from_archive(path, candidates):
+    try:
+        if path.lower().endswith(".npz"):
+            with np.load(path, allow_pickle=True) as payload:
+                keys = list(payload.files)
+                value = None
+                for key in keys:
+                    name = str(key)
+                    if name in candidates:
+                        value = payload[key]
+                        break
+                if value is None:
+                    for key in keys:
+                        name = os.path.splitext(os.path.basename(str(key)))[0]
+                        if name in candidates:
+                            value = payload[key]
+                            break
+                if value is None and len(keys) == 1:
+                    value = payload[keys[0]]
+                if value is None:
+                    return None
+                if value.dtype == object and value.shape == ():
+                    value = value.item()
+                return _normalize_frames(value)
+        if path.lower().endswith(".npy"):
+            value = np.load(path, allow_pickle=True)
+            if value.dtype == object and value.shape == ():
+                value = value.item()
+            chosen = _archive_lookup(value, candidates) if value.dtype == object else value
+            return _normalize_frames(chosen)
+        if path.lower().endswith(".pkl"):
+            import pickle
+
+            with open(path, "rb") as handle:
+                value = pickle.load(handle)
+            chosen = _archive_lookup(value, candidates)
+            return _normalize_frames(chosen)
+    except Exception:
+        return None
+    return None
+
+
+def _frames_from_any_path(path, duration, candidates):
+    if not path or not os.path.exists(path):
+        return None
+    if os.path.isdir(path):
+        frames = _frames_from_directory(path)
+        if frames is not None:
+            return frames
+        # Some archives store one sub-directory per video inside a parent.
+        for root, dirs, _ in os.walk(path):
+            for name in dirs:
+                if name in candidates:
+                    frames = _frames_from_directory(os.path.join(root, name))
                     if frames is not None:
                         return frames
-            for candidate in (video_id, raw_id, stem, filename, file_stem):
-                if not candidate:
-                    continue
-                for extension in VIDEO_EXTENSIONS:
-                    video_path = os.path.join(frames_root, candidate + extension)
-                    if os.path.isfile(video_path):
-                        try:
-                            frames = _frames_from_video(video_path, duration)
-                        except Exception:
-                            frames = None
-                        if frames is not None:
-                            return frames
-            # Images directly inside frames/ named <video_id>_0001.jpg.
-            names = []
-            for name in os.listdir(frames_root):
-                lowered = name.lower()
-                if not lowered.endswith(IMAGE_EXTENSIONS):
-                    continue
-                if lowered.startswith(video_id.lower()) or lowered.startswith(
-                    stem.lower()
-                ):
-                    names.append(name)
-            names.sort(key=_natural_key)
-            if names:
+        return None
+    lower = path.lower()
+    if lower.endswith(IMAGE_EXTENSIONS):
+        image = _read_image(path)
+        return None if image is None else image.reshape(1, FRAME_SIZE, FRAME_SIZE, 3)
+    if lower.endswith(VIDEO_EXTENSIONS):
+        try:
+            return _frames_from_video(path, duration)
+        except Exception:
+            return None
+    if lower.endswith((".npz", ".npy", ".pkl")):
+        return _frames_from_archive(path, candidates)
+    return None
+
+
+def _resample_frames(frames, duration):
+    frames = np.asarray(frames, dtype=np.uint8)
+    if frames.ndim == 3:
+        frames = frames.reshape(1, frames.shape[0], frames.shape[1], frames.shape[2])
+    if frames.shape[0] == 0:
+        return frames
+    target = frames.shape[0]
+    if duration is not None and float(duration) > 0:
+        target = max(1, int(round(float(duration))))
+    if target > 0 and frames.shape[0] > target:
+        indices = np.linspace(0, frames.shape[0] - 1, target)
+        frames = frames[np.round(indices).astype(int)]
+    return frames
+
+
+def load_frames(test_dir, video_id, raw_id, stem, duration=None,
+                filename="", file_stem="", frames_path=None):
+    candidates = []
+    for item in (video_id, raw_id, stem, filename, file_stem):
+        if item and str(item) not in candidates:
+            candidates.append(str(item))
+    stems = [os.path.splitext(os.path.basename(item))[0] for item in candidates]
+    for item in stems:
+        if item and item not in candidates:
+            candidates.append(item)
+    if frames_path:
+        for base in (test_dir, os.getcwd(), BASE_DIR):
+            candidate_path = str(frames_path)
+            if base and not os.path.isabs(candidate_path):
+                candidate_path = os.path.join(base, candidate_path)
+            frames = _frames_from_any_path(candidate_path, duration, candidates)
+            if frames is not None:
+                return frames
+    if not test_dir:
+        return None
+    frames_root = os.path.join(test_dir, "frames")
+    # Whole-frame archives next to videos.csv.
+    for name in ("frames.npz", "frames.npy", "frames.pkl", "redhanded_frames.pkl"):
+        for path in (os.path.join(test_dir, name), os.path.join(frames_root, name)):
+            frames = _frames_from_archive(path, candidates)
+            if frames is not None:
+                return frames
+    # Per-video direct matches inside frames/.
+    for root in (frames_root, os.path.join(test_dir, "videos"), test_dir):
+        if not os.path.isdir(root):
+            continue
+        for candidate in candidates:
+            frames = _frames_from_any_path(
+                os.path.join(root, candidate), duration, candidates
+            )
+            if frames is not None:
+                return frames
+            for extension in VIDEO_EXTENSIONS + (".npz", ".npy", ".pkl"):
+                frames = _frames_from_any_path(
+                    os.path.join(root, candidate + extension), duration, candidates
+                )
+                if frames is not None:
+                    return frames
+    if os.path.isdir(frames_root):
+        # Images directly inside frames/ named <video_id>_0001.jpg.
+        names = []
+        prefixes = tuple(
+            item.lower() + "_" for item in candidates if item
+        ) + tuple(item.lower() + "." for item in candidates if item)
+        for name in os.listdir(frames_root):
+            lowered = name.lower()
+            if not lowered.endswith(IMAGE_EXTENSIONS):
+                continue
+            if lowered.startswith(prefixes):
+                names.append(name)
+        names.sort(key=_natural_key)
+        if names:
+            frames = []
+            for name in names:
+                image = _read_image(os.path.join(frames_root, name))
+                if image is not None:
+                    frames.append(image)
+            if frames:
+                return np.stack(frames, axis=0)
+        # Nested layout: frames/<person>/<video_id>/... or frames/<video_id>/...
+        for root, dirs, files in os.walk(frames_root):
+            for name in list(dirs):
+                full = os.path.join(root, name)
+                if name in candidates:
+                    frames = _frames_from_directory(full)
+                    if frames is not None:
+                        return frames
+            matches = [
+                name
+                for name in files
+                if name.lower().startswith(prefixes)
+                and name.lower().endswith(IMAGE_EXTENSIONS)
+            ]
+            if matches:
+                matches.sort(key=_natural_key)
                 frames = []
-                for name in names:
-                    image = _read_image(os.path.join(frames_root, name))
+                for name in matches:
+                    image = _read_image(os.path.join(root, name))
                     if image is not None:
                         frames.append(image)
                 if frames:
@@ -319,26 +509,28 @@ def load_frames(test_dir, video_id, raw_id, stem, duration=None,
 
 
 def _frames_source_frames(record, test_dir):
+    duration = record.get("duration")
     frames = load_frames(
         test_dir,
         record["video_id"],
         record["raw_id"],
         record["stem"],
-        duration=record.get("duration"),
+        duration=duration,
         filename=record.get("filename", ""),
         file_stem=record.get("file_stem", ""),
+        frames_path=record.get("frames_path"),
     )
     if frames is not None:
-        return frames
+        return _resample_frames(frames, duration)
     # Offline only: never fetch remote URLs during inference.
     source = record.get("video_path")
     if source and os.path.isfile(str(source)):
         try:
-            frames = _frames_from_video(str(source), record.get("duration"))
+            frames = _frames_from_video(str(source), duration)
         except Exception:
             frames = None
         if frames is not None:
-            return frames
+            return _resample_frames(frames, duration)
     return None
 
 
@@ -386,16 +578,20 @@ def predict_record(record, test_dir=None):
         tabular = frame_df[tabular_cols].to_numpy(dtype=np.float32)
         steps = tabular.shape[0]
         if has_embed:
-            emb = np.asarray(embeddings)
+            emb = np.asarray(embeddings, dtype=np.float32)
             if emb.ndim == 1:
                 emb = emb.reshape(1, -1)
+            if emb.shape[0] == 1 and steps > 1:
+                emb = np.repeat(emb, steps, axis=0)
             emb = _fit_length(emb, steps, width=int(emb.shape[1]))
         else:
             emb = np.zeros((steps, 1024), dtype=np.float32)
     elif has_embed:
-        emb = np.asarray(embeddings)
+        emb = np.asarray(embeddings, dtype=np.float32)
         if emb.ndim == 1:
             emb = emb.reshape(1, -1)
+        if emb.shape[0] == 1 and duration and float(duration) > 1:
+            emb = np.repeat(emb, max(1, int(round(float(duration)))), axis=0)
         steps = emb.shape[0]
         effective = float(duration) if duration and float(duration) > 0 else float(steps)
         frame_df = None
@@ -484,6 +680,7 @@ def _predict_single_video(path, duration=None):
         "duration": duration,
         "video_path": path,
         "video_url": None,
+        "frames_path": None,
     }
     return predict_record(record, test_dir=None)
 
