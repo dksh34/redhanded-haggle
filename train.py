@@ -32,10 +32,10 @@ from engine.ensemble10 import (
     VISION_ENGINE,
     EngineBank,
     MetaAmplifier,
-    VisionSequenceEngine,
     engine_weights,
     meta_matrix,
 )
+from engine.torch_models import VisionSequenceEngine
 from engine.router import build_gate, video_summary
 from engine.temporal_net import focal_loss, soft_temporal_dice
 from extract_features import (
