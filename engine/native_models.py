@@ -287,11 +287,12 @@ def _batchnorm_np(values, weight, bias, mean, variance, eps=1e-5):
 
 
 def _gru_np(values, weights, prefix, suffix="", reverse=False):
+    raw_hh = weights[prefix + "weight_hh_l0" + suffix]
+    hidden = raw_hh.shape[1]
     w_ih = weights[prefix + "weight_ih_l0" + suffix].T.astype(np.float32)
-    w_hh = weights[prefix + "weight_hh_l0" + suffix].T.astype(np.float32)
+    w_hh = raw_hh.T.astype(np.float32)
     b_ih = weights[prefix + "bias_ih_l0" + suffix].astype(np.float32)
     b_hh = weights[prefix + "bias_hh_l0" + suffix].astype(np.float32)
-    hidden = w_hh.shape[1]
     steps = values.shape[0]
     output = np.zeros((steps, hidden), dtype=np.float32)
     h = np.zeros(hidden, dtype=np.float32)
