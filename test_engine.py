@@ -67,11 +67,11 @@ def test_corrupted_video_graceful():
 def test_ensemble10_stack_and_meta():
     from engine.ensemble10 import (
         MetaAmplifier,
-        ResTabNetClassifier,
         TABULAR_ENGINE_NAMES,
         engine_weights,
         meta_matrix,
     )
+    from engine.torch_models import ResTabNetClassifier
 
     rng = np.random.RandomState(0)
     labels = (rng.rand(240) > 0.6).astype(np.int32)
