@@ -15,3 +15,7 @@ predictions.csv
 predictions*.json
 __pycache__/
 screen_cache.pkl*
+model.joblib
+redhanded_engine.pt
+*.pt
+handy_train.log

@@ -372,7 +372,6 @@
       "engine_7",
       "engine_8",
       "vision",
-      "base_meta",
       "consensus",
       "vision_calibrated",
       "tab_consensus",
@@ -450,22 +449,22 @@
       "refiner_frame",
       "refiner_gate"
     ],
-    "feature_dim": 87,
+    "feature_dim": 86,
     "fold_count": 5,
     "folds": [
       {
         "fold": 1,
         "gold_video_ids": [
           "70cb379f",
-          "5f8e110d",
-          "69444bfe",
+          "97b0f8d3",
+          "2157880a",
+          "ab8ec908",
           "3ac21318",
-          "eb1ef3c1",
           "c4dcdbc7",
           "c4f43922",
           "0dbfc0f6",
-          "1cdfc68f",
-          "36bac44a"
+          "7b006dfd",
+          "a5e30a2c"
         ],
         "gold_temperature": 0.12,
         "manifold_hidden": 64,
@@ -531,13 +530,13 @@
           "70cb379f",
           "2157880a",
           "28372d2c",
-          "cde00bac",
+          "c288333d",
           "e65a8368",
-          "daaf90e7",
+          "1ea82a3c",
           "78154ecb",
-          "c8f2bed2",
-          "b795f6ea",
-          "d11884f8"
+          "d05423ff",
+          "d11884f8",
+          "c8f2bed2"
         ],
         "gold_temperature": 0.12,
         "manifold_hidden": 64,
@@ -601,15 +600,15 @@
         "fold": 3,
         "gold_video_ids": [
           "08745e4a",
-          "81e76b25",
-          "2157880a",
-          "cd51cc0e",
-          "fafc4ea0",
-          "1685fccb",
+          "b3759917",
+          "d6e03750",
+          "5f8e110d",
+          "45615f83",
           "33023cff",
           "933cab9b",
           "2e18fd31",
-          "068a3b80"
+          "39d0ce90",
+          "8724864a"
         ],
         "gold_temperature": 0.12,
         "manifold_hidden": 64,
@@ -673,15 +672,15 @@
         "fold": 4,
         "gold_video_ids": [
           "70cb379f",
-          "5f8e110d",
-          "af139ee7",
-          "d6e03750",
-          "81e76b25",
+          "1ddfe81d",
+          "97b0f8d3",
+          "ab8ec908",
+          "a34359e3",
           "1685fccb",
           "e537dc0a",
           "aedceae3",
-          "daaf90e7",
-          "fa9d9df2"
+          "7b812d2f",
+          "36bac44a"
         ],
         "gold_temperature": 0.12,
         "manifold_hidden": 64,
@@ -747,13 +746,13 @@
           "08745e4a",
           "81e76b25",
           "2157880a",
-          "ab8ec908",
-          "45615f83",
+          "cd51cc0e",
+          "36f78052",
           "1685fccb",
           "33023cff",
           "1cdfc68f",
-          "9f79feeb",
-          "c4f43922"
+          "dee1d8a2",
+          "7b006dfd"
         ],
         "gold_temperature": 0.12,
         "manifold_hidden": 64,
@@ -817,10 +816,10 @@
     "decoder_params": [
       0.3,
       0.1,
-      0.5,
-      0.5,
-      0.5,
-      1.0
+      0.0,
+      0.0,
+      0.0,
+      2.0
     ],
     "gate_threshold": 0.1,
     "smooth": true,
@@ -837,7 +836,7 @@
     "remaker_clip": 20.0,
     "remaker_jitter": 3,
     "gold_temperature": 0.12,
-    "online_seconds": 1.2615933418273926,
+    "online_seconds": 1.244626522064209,
     "online_curve": [
       [
         500,
@@ -870,56 +869,56 @@
       "folds": [
         {
           "fold": 1,
-          "train_features": 583,
+          "train_features": 1166,
           "valid_videos": 583,
-          "seconds": 9.854140281677246
+          "seconds": 11.416500568389893
         },
         {
           "fold": 2,
-          "train_features": 583,
+          "train_features": 1166,
           "valid_videos": 583,
-          "seconds": 7.951364517211914
+          "seconds": 10.544283390045166
         },
         {
           "fold": 3,
-          "train_features": 583,
+          "train_features": 1166,
           "valid_videos": 583,
-          "seconds": 8.190590858459473
+          "seconds": 11.136576175689697
         },
         {
           "fold": 4,
-          "train_features": 583,
+          "train_features": 1166,
           "valid_videos": 583,
-          "seconds": 8.017901182174683
+          "seconds": 10.739936828613281
         },
         {
           "fold": 5,
-          "train_features": 583,
+          "train_features": 1166,
           "valid_videos": 583,
-          "seconds": 8.213138580322266
+          "seconds": 10.244786262512207
         }
       ],
       "tuned": {
-        "score": 0.9191158000502386,
+        "score": 0.4375720089745922,
         "gate_threshold": 0.1,
         "high_thresh": 0.3,
         "low_thresh": 0.1,
-        "switch_cost": 0.5,
+        "switch_cost": 0.0,
         "min_len": 1,
-        "semi_markov_score": 0.888698556806989,
+        "semi_markov_score": 0.43686298443698507,
         "semi_markov_params": [
           0.3,
           0.1,
-          0.5,
-          0.5,
-          0.5,
-          1.0
+          0.0,
+          0.0,
+          0.0,
+          2.0
         ]
       },
-      "oof_competition_f1": 0.888698556806989,
-      "grid_f1": 0.9191158000502386,
-      "train_seconds": 49.15263557434082
+      "oof_competition_f1": 0.43686298443698507,
+      "grid_f1": 0.4375720089745922,
+      "train_seconds": 60.00961399078369
     },
-    "trained_at": "2026-12-20T19:57:15"
+    "trained_at": "2026-12-20T20:15:21"
   }
 }
