@@ -118,10 +118,12 @@ With no arguments it looks for `test/videos.csv` next to `predict.py` or in
 the current directory, then:
 
 1. reads `test/videos.csv` (detects ID/filename/duration columns dynamically),
-2. uses `test/frames/` (image frame directories or video files) and/or
-   `test/embeddings.npz` (keys by video ID, stem, or filename),
-3. runs Stage 0 gate + 10-engine base ensemble + HandyMechanics 5-fold
-   pipeline + calibration + Semi-Markov Viterbi decoding,
+2. uses `test/frames/` (image frame directories, per-video `.npy`/`.npz`
+   archives, whole-frame archives, or local video files) and/or
+   `test/embeddings.npz` (keys by video ID, stem, or filename); frame
+   directories with more than one image per second are resampled to 1 FPS,
+3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
+   calibration + simple threshold decoding (threshold 0.10, minimum run 2 s),
 4. writes `predictions.csv` next to `predict.py` with exactly the columns
    `id,start,end` (one row per predicted segment; videos with no segment have
    no row):
