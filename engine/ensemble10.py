@@ -38,6 +38,20 @@ except Exception:  # pragma: no cover - optional dependency
     CatBoostClassifier = None
     HAS_CATBOOST = False
 
+def __getattr__(name):
+    """Lazy legacy aliases for pickled training checkpoints only."""
+    if name in (
+        "VisionSequenceEngine",
+        "ResTabNet",
+        "ResTabNetClassifier",
+        "_ResidualBlock",
+    ):
+        from engine import torch_models
+
+        return getattr(torch_models, name)
+    raise AttributeError("module %s has no attribute %s" % (__name__, name))
+
+
 TABULAR_ENGINE_NAMES = [
     "lgbm",
     "lgbm_dart",
