@@ -1,10 +1,6 @@
 """Sub-engines 9-12: consensus, uncertainty, within-video ranks and dynamics."""
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
-
-from engine.ensemble10 import engine_weights
 
 
 def _rank_percentile(values):
@@ -57,6 +53,8 @@ class OOFWeightedConsensusEngine:
         labels = np.asarray(labels, dtype=np.int64)
         if probabilities.ndim == 1:
             probabilities = probabilities.reshape(-1, 1)
+        from sklearn.metrics import roc_auc_score
+
         skills = []
         for column in range(probabilities.shape[1]):
             try:
@@ -81,6 +79,8 @@ class OOFWeightedConsensusEngine:
         logit = np.log(clipped / (1.0 - clipped)).reshape(-1, 1)
         target = labels[sample]
         if target.min() != target.max():
+            from sklearn.linear_model import LogisticRegression
+
             model = LogisticRegression(alpha=1.0, max_iter=500, solver="lbfgs")
             model.fit(logit, target)
             self.vision_slope = float(model.coef_[0, 0])

@@ -1,20 +1,17 @@
 venv/
 train.json
+videos/
+test/
 *.mp4
 *.webm
-videos/
+*.mkv
 cache/
 *.parquet
-*.pkl
 *.part
+*.pkl
+*.npy
+*.pyc
+predictions.csv
 predictions*.json
 __pycache__/
-
-# The standalone checkpoints must stay tracked for offline grading.
-!redhanded_engine.pt
-!model.joblib
-*.pkl
-*.parquet
-oof_cache.pkl
-*.npy
 screen_cache.pkl*

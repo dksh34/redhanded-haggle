@@ -1,11 +1,21 @@
 """Custom temporal flow network."""
 
-import torch
-from torch import nn
-import torch.nn.functional as F
+try:
+    import torch
+    from torch import nn
+    import torch.nn.functional as F
+
+    HAS_TORCH = True
+except Exception:  # pragma: no cover - optional at inference
+    torch = None
+    nn = None
+    F = None
+    HAS_TORCH = False
+
+_Module = nn.Module if HAS_TORCH else object
 
 
-class ResidualDilatedBlock(nn.Module):
+class ResidualDilatedBlock(_Module):
     def __init__(self, channels, dilation):
         super().__init__()
         padding = dilation
@@ -22,7 +32,7 @@ class ResidualDilatedBlock(nn.Module):
         return x + F.gelu(self.norm(self.conv(x)))
 
 
-class TemporalFlowNet(nn.Module):
+class TemporalFlowNet(_Module):
     def __init__(self, screen_dim=96, scalar_dim=16, hidden_dim=96):
         super().__init__()
         input_dim = screen_dim + scalar_dim + 4

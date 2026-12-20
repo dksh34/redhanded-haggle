@@ -3,9 +3,6 @@
 import numpy as np
 from numba import njit
 from scipy.signal import savgol_filter
-from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import log_loss
 
 
 def _logit(values):
@@ -29,6 +26,10 @@ class ProbabilityCalibrator:
         self.y_thresholds = None
 
     def fit(self, probabilities, labels):
+        from sklearn.isotonic import IsotonicRegression
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.metrics import log_loss
+
         probabilities = np.asarray(probabilities, dtype=np.float64).reshape(-1)
         labels = np.asarray(labels, dtype=np.int32).reshape(-1)
         if probabilities.shape[0] == 0 or labels.min() == labels.max():

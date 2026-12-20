@@ -12,7 +12,6 @@ import time
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-import torch
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     HistGradientBoostingClassifier,
@@ -22,9 +21,20 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import QuantileTransformer, RobustScaler
-from torch import nn
 
 from engine.temporal_net import ResidualDilatedBlock
+
+try:
+    import torch
+    from torch import nn
+
+    HAS_TORCH = True
+except Exception:  # pragma: no cover - optional at inference
+    torch = None
+    nn = None
+    HAS_TORCH = False
+
+_Module = nn.Module if HAS_TORCH else object
 
 try:
     from xgboost import XGBClassifier
@@ -146,7 +156,7 @@ class CalibratedLinearEngine:
         return self.model.predict_proba(scaled)
 
 
-class VisionSequenceEngine(nn.Module):
+class VisionSequenceEngine(_Module):
     """Dilated temporal net with a BiGRU over visual embedding windows."""
 
     def __init__(self, embed_dim=24, scalar_dim=64, temporal_dim=4, hidden=128):
@@ -176,7 +186,7 @@ class VisionSequenceEngine(nn.Module):
         return self.head(self.norm(sequence)).squeeze(-1)
 
 
-class _ResidualBlock(nn.Module):
+class _ResidualBlock(_Module):
     def __init__(self, dim, dropout):
         super().__init__()
         self.block = nn.Sequential(
@@ -192,7 +202,7 @@ class _ResidualBlock(nn.Module):
         return inputs + self.block(inputs)
 
 
-class ResTabNet(nn.Module):
+class ResTabNet(_Module):
     """Residual tabular MLP with LayerNorm, SiLU and dropout."""
 
     def __init__(self, input_dim, hidden_dim=128, dropout=0.25):
@@ -228,6 +238,9 @@ class ResTabNetClassifier:
         self.model = None
 
     def fit(self, rows, labels):
+        import torch as _torch
+
+        torch = _torch
         torch.set_num_threads(max(1, int(self.threads)))
         torch.manual_seed(self.seed)
         rows = np.asarray(rows, dtype=np.float32)
@@ -272,12 +285,14 @@ class ResTabNetClassifier:
         rows = np.asarray(rows, dtype=np.float32)
         normalised = self.scaler.transform(rows).astype(np.float32)
         outputs = np.zeros(normalised.shape[0], dtype=np.float32)
-        with torch.no_grad():
+        import torch as _torch
+
+        with _torch.no_grad():
             for start in range(0, normalised.shape[0], 8192):
-                chunk = torch.from_numpy(normalised[start:start + 8192])
+                chunk = _torch.from_numpy(normalised[start:start + 8192])
                 logits = self.model(chunk)
                 outputs[start:start + 8192] = (
-                    torch.sigmoid(logits).numpy().astype(np.float32)
+                    _torch.sigmoid(logits).numpy().astype(np.float32)
                 )
         return np.stack([1.0 - outputs, outputs], axis=1)
 

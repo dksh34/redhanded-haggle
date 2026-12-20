@@ -10,11 +10,7 @@ import os
 import random
 import time
 
-import av
 import numpy as np
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -28,6 +24,10 @@ RETRY_STATUSES = (429, 503)
 
 def build_session(pool_size=6):
     """Session with a small connection pool that also sets a browser UA."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+
     session = requests.Session()
     session.headers.update(
         {
@@ -52,7 +52,16 @@ def build_session(pool_size=6):
     return session
 
 
-_DEFAULT_SESSION = build_session(DEFAULT_WORKERS)
+_DEFAULT_SESSION = None
+
+
+def _session(session=None):
+    global _DEFAULT_SESSION
+    if session is not None:
+        return session
+    if _DEFAULT_SESSION is None:
+        _DEFAULT_SESSION = build_session(DEFAULT_WORKERS)
+    return _DEFAULT_SESSION
 
 
 def is_url(source):
@@ -92,7 +101,7 @@ def fetch_bytes(source, session=None, timeout=DEFAULT_TIMEOUT, cache_path=None):
         with open(cache_path, "rb") as handle:
             return handle.read()
 
-    sess = session if session is not None else _DEFAULT_SESSION
+    sess = _session(session)
     last_error = None
     for attempt in range(len(BACKOFF_STEPS) + 1):
         response = None
@@ -205,6 +214,8 @@ def stream_1fps(
     payload = fetch_bytes(
         source, session=session, timeout=timeout, cache_path=cache_path
     )
+
+    import av
 
     keyframes = None
     keyframe_stamps = None
