@@ -871,6 +871,17 @@ def train(args):
             ),
             flush=True,
         )
+    if not getattr(args, "skip_handy", False):
+        from engine.export_artifacts import export_base_artifacts
+        from handy_mechanics.training import train_handy
+
+        export_info = export_base_artifacts(os.path.dirname(os.path.abspath(args.model_out)))
+        print(
+            "Exported version-safe artifacts: %.2f MB"
+            % (export_info["bytes"] / (1024.0 * 1024.0)),
+            flush=True,
+        )
+        train_handy(os.path.dirname(os.path.abspath(args.model_out)), seed=args.seed)
     return bundle
 
 
@@ -997,6 +1008,11 @@ def parse_args(argv=None):
         "--refresh-meta",
         action="store_true",
         help="Retrain only the meta-amplifier from the cached OOF predictions",
+    )
+    parser.add_argument(
+        "--skip-handy",
+        action="store_true",
+        help="Skip HandyMechanics artifact export/training after base training",
     )
     return parser.parse_args(argv)
 

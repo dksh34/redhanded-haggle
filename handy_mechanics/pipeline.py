@@ -26,7 +26,7 @@ from handy_mechanics.online_learner import TestTimeSelfCalibrator
 
 FEATURE_NAMES = (
     ["engine_%d" % index for index in range(9)]
-    + ["vision", "base_meta"]
+    + ["vision"]
     + ["consensus", "vision_calibrated", "tab_consensus"]
     + [
         "uncertainty_std",
@@ -227,16 +227,6 @@ class FoldComponents:
                 [vision, np.zeros(steps - vision.shape[0], dtype=np.float32)]
             )
         vision = vision[:steps]
-        base_meta = np.asarray(record["base_meta"], dtype=np.float32).reshape(-1)
-        if base_meta.shape[0] < steps:
-            base_meta = np.concatenate(
-                [
-                    base_meta,
-                    np.zeros(steps - base_meta.shape[0], dtype=np.float32),
-                ]
-            )
-        base_meta = base_meta[:steps]
-
         descriptor_record = {
             "canonical": canonical,
             "proj_embed": projected,
@@ -248,9 +238,7 @@ class FoldComponents:
         consensus_prob = consensus_output["consensus"]
         uncertainty = self.damper.transform(engines, vision, consensus_prob)
         ranks = self.rank_calibrator.transform(engines, vision)
-        derivatives = self.derivative.transform(
-            base_meta if base_meta.size else consensus_prob
-        )
+        derivatives = self.derivative.transform(consensus_prob)
         manifold = self.manifold.transform(canonical)
         tracks = self.deformer.decompose(
             features, np.concatenate([engines, vision.reshape(-1, 1)], axis=1)
@@ -259,7 +247,7 @@ class FoldComponents:
         summary_block = np.tile(
             track_summary.reshape(1, -1), (steps, 1)
         ).astype(np.float32)
-        ttc_probability = self.ttc.transform(base_meta, crossref)
+        ttc_probability = self.ttc.transform(consensus_prob, crossref)
         online_input = np.concatenate(
             [canonical, engines, vision.reshape(-1, 1)], axis=1
         ).astype(np.float32)
@@ -272,7 +260,6 @@ class FoldComponents:
                 projected,
                 engines,
                 vision.reshape(-1, 1),
-                base_meta.reshape(-1, 1),
             ],
             axis=1,
         ).astype(np.float32)
@@ -294,7 +281,6 @@ class FoldComponents:
         blocks = [
             engines,
             vision.reshape(-1, 1),
-            base_meta.reshape(-1, 1),
             consensus_output["consensus"].reshape(-1, 1),
             consensus_output["vision_calibrated"].reshape(-1, 1),
             consensus_output["tab_consensus"].reshape(-1, 1),

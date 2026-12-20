@@ -77,7 +77,6 @@ def _load_caches(base_dir):
 def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS):
     """Build per-video record dicts aligned with the OOF cache."""
     started = time.time()
-    base = load_base_artifacts(base_dir)
     df, oof, embeddings = _load_caches(base_dir)
     projection = embed_projection()
     remaker = CanonicalWorkspaceRemaker()
@@ -127,7 +126,6 @@ def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS):
             )
             engines = np.vstack([engines, pad])
         engines = engines[:steps]
-        base_meta = base.meta_probability(engines, vision)
         duration = float(item.get("duration", float(steps)))
         records[video_id] = {
             "video_id": video_id,
@@ -140,7 +138,6 @@ def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS):
             "proj_embed": projected,
             "engines": engines,
             "vision": vision,
-            "base_meta": base_meta,
             "labels": labels[:steps],
             "truth": item.get("truth", []),
             "gate": float(item.get("gate", 0.0)),
@@ -170,7 +167,6 @@ def _refiner_inputs(record):
             record["proj_embed"][:steps],
             record["engines"][:steps],
             record["vision"][:steps].reshape(-1, 1),
-            record["base_meta"][:steps].reshape(-1, 1),
         ],
         axis=1,
     ).astype(np.float32)
@@ -185,7 +181,7 @@ def train_refiner(video_ids, records, seed=42):
 
     torch.set_num_threads(4)
     torch.manual_seed(seed)
-    input_dim = 66 + 16 + 9 + 1 + 1
+    input_dim = 66 + 16 + 9 + 1
     model = DilatedSwiGLUTCNRefiner(
         input_dim,
         hidden=REFINER_HIDDEN,
@@ -485,7 +481,7 @@ def train_handy(base_dir=".", seed=42):
         valid_ids = [video_ids[index] for index in valid_index]
         rng = np.random.RandomState(seed + fold)
         order = rng.permutation(len(train_ids))
-        cut = int(0.75 * len(train_ids))
+        cut = int(0.50 * len(train_ids))
         component_ids = [train_ids[index] for index in order[:cut]]
         meta_ids = [train_ids[index] for index in order[cut:]]
         print(

@@ -126,6 +126,9 @@ def read_videos_csv(path):
         fieldnames, ["video_path", "path", "local_path", "file_path"]
     )
     url_col = _find_column(fieldnames, ["video_url", "url"])
+    filename_col = _find_column(
+        fieldnames, ["filename", "file_name", "file", "name"]
+    )
     records = []
     for index, row in enumerate(rows):
         raw_id = str(row.get(id_col, index)) if id_col else str(index)
@@ -135,6 +138,10 @@ def read_videos_csv(path):
             video_id = raw_id
         else:
             video_id = stem or raw_id
+        filename = ""
+        if filename_col:
+            filename = str(row.get(filename_col, "")).strip()
+        file_stem = os.path.splitext(os.path.basename(filename))[0] if filename else ""
         duration = None
         if duration_col:
             text = str(row.get(duration_col, "")).strip()
@@ -148,6 +155,8 @@ def read_videos_csv(path):
                 "video_id": video_id,
                 "raw_id": raw_id,
                 "stem": stem,
+                "filename": filename,
+                "file_stem": file_stem,
                 "duration": duration,
                 "video_path": row.get(path_col) if path_col else None,
                 "video_url": row.get(url_col) if url_col else None,
@@ -196,11 +205,15 @@ def _load_embeddings(test_dir):
     return _EMBEDDINGS, _EMBED_KEYS
 
 
-def lookup_embeddings(test_dir, video_id, raw_id, stem):
+def lookup_embeddings(test_dir, video_id, raw_id, stem, filename="",
+                      file_stem=""):
     store, keys = _load_embeddings(test_dir)
     if not store:
         return None
     candidates = [video_id, raw_id, stem]
+    for extra in (filename, file_stem):
+        if extra:
+            candidates.append(extra)
     for suffix in ("_embeddings", "_embedding", "_features", "_emb"):
         candidates.append(video_id + suffix)
     for candidate in candidates:
@@ -209,9 +222,10 @@ def lookup_embeddings(test_dir, video_id, raw_id, stem):
         if candidate in keys:
             return store[keys[candidate]]
     # Flexible fallback: prefix match on stem.
+    wanted = set([video_id, stem, file_stem]) - set([""])
     for key, value in store.items():
         key_stem = os.path.splitext(os.path.basename(str(key)))[0]
-        if key_stem == stem or key_stem == video_id:
+        if key_stem in wanted:
             return value
     return None
 
@@ -257,17 +271,22 @@ def _frames_from_video(path, duration=None):
     return np.asarray(frames, dtype=np.uint8)
 
 
-def load_frames(test_dir, video_id, raw_id, stem, duration=None):
+def load_frames(test_dir, video_id, raw_id, stem, duration=None,
+                filename="", file_stem=""):
     if test_dir:
         frames_root = os.path.join(test_dir, "frames")
         if os.path.isdir(frames_root):
-            for candidate in (video_id, raw_id, stem):
+            for candidate in (video_id, raw_id, stem, filename, file_stem):
+                if not candidate:
+                    continue
                 directory = os.path.join(frames_root, candidate)
                 if os.path.isdir(directory):
                     frames = _frames_from_directory(directory)
                     if frames is not None:
                         return frames
-            for candidate in (video_id, raw_id, stem):
+            for candidate in (video_id, raw_id, stem, filename, file_stem):
+                if not candidate:
+                    continue
                 for extension in VIDEO_EXTENSIONS:
                     video_path = os.path.join(frames_root, candidate + extension)
                     if os.path.isfile(video_path):
@@ -306,6 +325,8 @@ def _frames_source_frames(record, test_dir):
         record["raw_id"],
         record["stem"],
         duration=record.get("duration"),
+        filename=record.get("filename", ""),
+        file_stem=record.get("file_stem", ""),
     )
     if frames is not None:
         return frames
@@ -359,7 +380,12 @@ def predict_record(record, test_dir=None):
     base = _get_base()
     handy = _get_handy()
     embeddings = lookup_embeddings(
-        test_dir, record["video_id"], record["raw_id"], record["stem"]
+        test_dir,
+        record["video_id"],
+        record["raw_id"],
+        record["stem"],
+        filename=record.get("filename", ""),
+        file_stem=record.get("file_stem", ""),
     )
     frames = _frames_source_frames(record, test_dir)
     duration = record.get("duration")
@@ -427,7 +453,6 @@ def predict_record(record, test_dir=None):
         else np.zeros(tabular.shape[0], dtype=np.float32)
     )
     engines = base.engine_probabilities(tabular, vision)
-    base_meta = base.meta_probability(engines, vision)
     projected = (
         (emb[: tabular.shape[0]].astype(np.float32) @ _get_projection())
         if has_embed
@@ -441,7 +466,6 @@ def predict_record(record, test_dir=None):
         "proj_embed": projected,
         "engines": engines,
         "vision": vision,
-        "base_meta": base_meta,
         "duration": effective_duration,
     }
     segments, probability = handy.predict(
