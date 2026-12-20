@@ -1,7 +1,6 @@
 """Sub-engines 17-18: real-time online auto-learning and test-time cal."""
 
 import numpy as np
-from sklearn.linear_model import SGDClassifier
 
 from engine.decoder import viterbi_decode
 from engine.metrics import competition_f1
@@ -19,6 +18,8 @@ class OnlineAutoLearner:
     """Video-by-video online SGD update weighted by duration and F1 error."""
 
     def __init__(self, feature_dim, seed=42, alpha=1e-4):
+        from sklearn.linear_model import SGDClassifier
+
         self.feature_dim = int(feature_dim)
         self.seed = int(seed)
         self.alpha = float(alpha)

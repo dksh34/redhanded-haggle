@@ -20,8 +20,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import cv2
 import numpy as np
 import pandas as pd
-import requests
-import torch
 
 from engine.color_light import (
     CONTEXT_BASE,
@@ -347,8 +345,9 @@ def screen_tensor(thumbs):
 
 
 def build_embedder(pretrained=True):
-    """MobileNetV3-Small body with no classifier head."""
+    """MobileNetV3-Small body with no classifier head (training only)."""
     import timm
+    import torch
 
     model = timm.create_model(EMBED_MODEL, pretrained=pretrained, num_classes=0)
     model.eval()
@@ -382,9 +381,11 @@ def _normalisation(model):
 
 
 def embed_frames(model, rgb_frames, batch_size=64):
-    """One visual embedding per second, computed in batches."""
+    """One visual embedding per second, computed in batches (training only)."""
     if rgb_frames.shape[0] == 0:
         return np.zeros((0, EMBED_DIMS), dtype=EMBED_DTYPE)
+    import torch
+
     mean, std = _normalisation(model)
     mean_tensor = torch.from_numpy(mean)
     std_tensor = torch.from_numpy(std)
@@ -491,6 +492,8 @@ def _process_record(
     worker_index=0, thread_count=1, embed_lock=None
 ):
     acquired = False
+    import torch
+
     torch.set_num_threads(max(1, thread_count))
     duration = safe_duration(record)
     record_id = str(record["id"])
