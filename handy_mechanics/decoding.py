@@ -284,6 +284,34 @@ def snap_boundaries(segments, probabilities, duration, radius=1):
     return output
 
 
+def decode_threshold(probability, duration, threshold=0.10, min_len=2):
+    """Simple, stable decoder: threshold calibrated probabilities into runs."""
+    values = np.asarray(probability, dtype=np.float64).reshape(-1)
+    if values.shape[0] == 0:
+        return []
+    duration = float(duration)
+    if duration <= 0:
+        duration = float(values.shape[0])
+    limit = min(values.shape[0], int(np.ceil(duration)))
+    mask = values[:limit] >= float(threshold)
+    segments = []
+    index = 0
+    while index < limit:
+        if not mask[index]:
+            index += 1
+            continue
+        end = index + 1
+        while end < limit and mask[end]:
+            end += 1
+        if end - index >= int(min_len):
+            start_time = float(index)
+            end_time = min(float(end), duration)
+            if end_time > start_time:
+                segments.append([round(start_time, 3), round(end_time, 3)])
+        index = end
+    return segments
+
+
 def decode_semi_markov(
     probability,
     params,

@@ -26,8 +26,9 @@ The final system has three layers:
    - Sub-engines 17-18: an online auto-learner (used for validation curves)
      and a label-free test-time self-calibrator.
    - Sub-engines 19-20: probability calibration (Platt / isotonic) and a
-     Numba `@njit` Semi-Markov Viterbi decoder with duration prior, hysteresis
-     and boundary snapping.
+     simple calibrated-probability threshold decoder (threshold 0.10, minimum
+     run length 2 s). The training code also keeps a Numba Semi-Markov Viterbi
+     evaluator for diagnostics.
 
 Five fold pipelines are trained with `GroupKFold` by person and averaged at
 inference. All fold components and the final Handy meta boosters are stored in
