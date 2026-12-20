@@ -195,7 +195,12 @@ class FoldComponents:
         steps = features.shape[0]
         if steps == 0:
             return np.zeros((0, len(FEATURE_NAMES)), dtype=np.float32)
-        canonical, energy, phase, _, _ = self.remaker.transform(features)
+        if record.get("canonical") is not None:
+            canonical = np.asarray(record["canonical"], dtype=np.float32)[:steps]
+            energy = np.asarray(record["energy"], dtype=np.float32)[:steps]
+            phase = np.asarray(record["phase"], dtype=np.float32)[:steps]
+        else:
+            canonical, energy, phase, _, _ = self.remaker.transform(features)
         projected = np.asarray(record["proj_embed"], dtype=np.float32)
         if projected.ndim == 1:
             projected = projected.reshape(1, -1)
