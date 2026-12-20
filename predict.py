@@ -330,30 +330,12 @@ def _frames_source_frames(record, test_dir):
     )
     if frames is not None:
         return frames
-    for key in ("video_path", "video_url"):
-        source = record.get(key)
-        if not source:
-            continue
-        source = str(source)
-        if source.startswith("http://") or source.startswith("https://"):
-            try:
-                from extract_features import download_video
-
-                local = os.path.join(
-                    test_dir or BASE_DIR,
-                    "videos",
-                    "%s.mp4" % record["video_id"],
-                )
-                download_video(source, local)
-                frames = _frames_from_video(local, record.get("duration"))
-            except Exception:
-                frames = None
-        elif os.path.isfile(source):
-            try:
-                frames = _frames_from_video(source, record.get("duration"))
-            except Exception:
-                frames = None
-        else:
+    # Offline only: never fetch remote URLs during inference.
+    source = record.get("video_path")
+    if source and os.path.isfile(str(source)):
+        try:
+            frames = _frames_from_video(str(source), record.get("duration"))
+        except Exception:
             frames = None
         if frames is not None:
             return frames
@@ -482,9 +464,16 @@ def predict_record(record, test_dir=None):
 def _write_predictions(path, rows):
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["video_id", "segments"])
+        writer.writerow(["id", "start", "end"])
         for video_id, segments in rows:
-            writer.writerow([video_id, json.dumps(segments)])
+            for segment in segments or []:
+                if len(segment) < 2:
+                    continue
+                start = float(segment[0])
+                end = float(segment[1])
+                if end <= start:
+                    continue
+                writer.writerow([video_id, round(start, 3), round(end, 3)])
 
 
 def _predict_single_video(path, duration=None):

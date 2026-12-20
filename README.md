@@ -121,12 +121,14 @@ the current directory, then:
    `test/embeddings.npz` (keys by video ID, stem, or filename),
 3. runs Stage 0 gate + 10-engine base ensemble + HandyMechanics 5-fold
    pipeline + calibration + Semi-Markov Viterbi decoding,
-4. writes `predictions.csv` next to `predict.py`:
+4. writes `predictions.csv` next to `predict.py` with exactly the columns
+   `id,start,end` (one row per predicted segment; videos with no segment have
+   no row):
 
 ```
-video_id,segments
-video_001,"[[12.0, 25.0]]"
-video_002,[]
+id,start,end
+video_001,12.0,25.0
+video_001,40.0,52.5
 ```
 
 Single-video testing is also supported:
