@@ -39,11 +39,12 @@ def _conv1d(values, weight, bias, dilation=1):
 
 def _gru_forward(values, weights, suffix="", reverse=False):
     """Single-direction GRU matching PyTorch's gate order and math."""
-    hidden = weights["weight_hh_l0" + suffix].shape[1]
-    w_ih = weights["weight_ih_l0" + suffix].T.astype(np.float32)
-    w_hh = weights["weight_hh_l0" + suffix].T.astype(np.float32)
-    b_ih = weights["bias_ih_l0" + suffix].astype(np.float32)
-    b_hh = weights["bias_hh_l0" + suffix].astype(np.float32)
+    raw_hh = weights["gru.weight_hh_l0" + suffix]
+    hidden = raw_hh.shape[1]
+    w_ih = weights["gru.weight_ih_l0" + suffix].T.astype(np.float32)
+    w_hh = raw_hh.T.astype(np.float32)
+    b_ih = weights["gru.bias_ih_l0" + suffix].astype(np.float32)
+    b_hh = weights["gru.bias_hh_l0" + suffix].astype(np.float32)
     steps = values.shape[0]
     output = np.zeros((steps, hidden), dtype=np.float32)
     h = np.zeros(hidden, dtype=np.float32)

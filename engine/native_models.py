@@ -340,16 +340,16 @@ def numpy_vision_logits(weights, prefix, inputs, dilations=(1, 2, 4, 8, 16)):
             weights[_sanitize(prefix, block + "norm.running_var")],
         )
         sequence = sequence + _gelu(hidden)
-    sequence = _layer_norm(
-        sequence,
-        weights[_sanitize(prefix, "norm.weight")],
-        weights[_sanitize(prefix, "norm.bias")],
-    )
     forward = _gru_np(sequence, weights, prefix + "__gru__", suffix="")
     reverse = _gru_np(
         sequence, weights, prefix + "__gru__", suffix="_reverse", reverse=True
     )
     sequence = np.concatenate([forward, reverse], axis=1)
+    sequence = _layer_norm(
+        sequence,
+        weights[_sanitize(prefix, "norm.weight")],
+        weights[_sanitize(prefix, "norm.bias")],
+    )
     head_weight = weights[_sanitize(prefix, "head.weight")].reshape(-1)
     head_bias = float(weights[_sanitize(prefix, "head.bias")].reshape(-1)[0])
     return (sequence @ head_weight.astype(np.float32) + head_bias).astype(
