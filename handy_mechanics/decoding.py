@@ -284,9 +284,27 @@ def snap_boundaries(segments, probabilities, duration, radius=1):
     return output
 
 
-def decode_threshold(probability, duration, threshold=0.10, min_len=2):
-    """Simple, stable decoder: threshold calibrated probabilities into runs."""
+def moving_average_smooth(probability, window=3):
+    """Centered moving average with edge replication (no boundary drop)."""
     values = np.asarray(probability, dtype=np.float64).reshape(-1)
+    steps = values.shape[0]
+    window = int(window)
+    if steps < 2 or window < 2:
+        return values.astype(np.float32)
+    window = min(window, steps)
+    half = window // 2
+    padded = np.pad(values, (half, window - 1 - half), mode="edge")
+    kernel = np.ones(window, dtype=np.float64) / float(window)
+    smoothed = np.convolve(padded, kernel, mode="valid")
+    return np.clip(smoothed, 0.0, 1.0).astype(np.float32)
+
+
+def decode_threshold(probability, duration, threshold=0.085, min_len=2,
+                     smooth_window=3):
+    """Simple, stable decoder: smooth and threshold calibrated probabilities."""
+    values = moving_average_smooth(probability, smooth_window).astype(
+        np.float64
+    )
     if values.shape[0] == 0:
         return []
     duration = float(duration)

@@ -821,6 +821,9 @@
       0.0,
       2.0
     ],
+    "simple_threshold": 0.085,
+    "simple_min_len": 2,
+    "simple_smooth_window": 3,
     "gate_threshold": 0.1,
     "smooth": true,
     "snap": true,
