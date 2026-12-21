@@ -45,6 +45,7 @@ _HANDY = None
 _PROJECTION = None
 _EMBEDDINGS = None
 _EMBED_KEYS = None
+_WARNED_EMBED_DIM = False
 
 
 def _natural_key(text):
@@ -231,6 +232,36 @@ def lookup_embeddings(test_dir, video_id, raw_id, stem, filename="",
         if key_stem in wanted:
             return value
     return None
+
+
+def _usable_embeddings(value, expected_dim):
+    """Return embeddings only when they match the trained feature width."""
+    global _WARNED_EMBED_DIM
+    try:
+        array = np.asarray(value, dtype=np.float32)
+    except Exception:
+        array = None
+    usable = (
+        array is not None
+        and array.size > 0
+        and (array.ndim == 1 or array.ndim == 2)
+        and array.shape[-1] == int(expected_dim)
+    )
+    if not usable:
+        if not _WARNED_EMBED_DIM:
+            shape = None if array is None else tuple(array.shape)
+            print(
+                "WARNING: ignoring incompatible embeddings %s (expected width %d)"
+                % (shape, int(expected_dim)),
+                file=sys.stderr,
+            )
+            _WARNED_EMBED_DIM = True
+        return None
+    if array.ndim == 1:
+        array = array.reshape(1, -1)
+    if not np.all(np.isfinite(array)):
+        array = np.nan_to_num(array, nan=0.0, posinf=0.0, neginf=0.0)
+    return array
 
 
 def _read_image(path):
@@ -561,6 +592,10 @@ def predict_record(record, test_dir=None):
         filename=record.get("filename", ""),
         file_stem=record.get("file_stem", ""),
     )
+    if embeddings is not None:
+        embeddings = _usable_embeddings(
+            embeddings, int(base.weights["pca_mean"].shape[0])
+        )
     frames = _frames_source_frames(record, test_dir)
     duration = record.get("duration")
     has_embed = embeddings is not None and np.asarray(embeddings).size > 0

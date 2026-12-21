@@ -120,7 +120,9 @@ the current directory, then:
 1. reads `test/videos.csv` (detects ID/filename/duration columns dynamically),
 2. uses `test/frames/` (image frame directories, per-video `.npy`/`.npz`
    archives, whole-frame archives, or local video files) and/or
-   `test/embeddings.npz` (keys by video ID, stem, or filename); frame
+   `test/embeddings.npz` (keys by video ID, stem, or filename); embeddings
+   whose width does not match the trained 1024-d features (for example
+   512-d CLIP vectors) are ignored and the frames are used instead; frame
    directories with more than one image per second are resampled to 1 FPS,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
    calibration + simple threshold decoding (3 s smoothing, threshold 0.085,
