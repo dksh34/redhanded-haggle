@@ -26,9 +26,9 @@ The final system has three layers:
    - Sub-engines 17-18: an online auto-learner (used for validation curves)
      and a label-free test-time self-calibrator.
    - Sub-engines 19-20: probability calibration (Platt / isotonic) and a
-     simple calibrated-probability threshold decoder (threshold 0.10, minimum
-     run length 2 s). The training code also keeps a Numba Semi-Markov Viterbi
-     evaluator for diagnostics.
+     simple calibrated-probability threshold decoder (3 s moving-average
+     smoothing, threshold 0.085, minimum run length 2 s). The training code
+     also keeps a Numba Semi-Markov Viterbi evaluator for diagnostics.
 
 Five fold pipelines are trained with `GroupKFold` by person and averaged at
 inference. All fold components and the final Handy meta boosters are stored in
@@ -123,7 +123,8 @@ the current directory, then:
    `test/embeddings.npz` (keys by video ID, stem, or filename); frame
    directories with more than one image per second are resampled to 1 FPS,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
-   calibration + simple threshold decoding (threshold 0.10, minimum run 2 s),
+   calibration + simple threshold decoding (3 s smoothing, threshold 0.085,
+   minimum run 2 s),
 4. writes `predictions.csv` next to `predict.py` with exactly the columns
    `id,start,end` (one row per predicted segment; videos with no segment have
    no row):
