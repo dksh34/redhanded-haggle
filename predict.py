@@ -1,4 +1,4 @@
-"""Offline prediction for RedHanded + HandyMechanics (no torch needed).
+"""Offline prediction for RedHanded + HandyMechanics.
 
 Default usage (Haggle style):
     python predict.py

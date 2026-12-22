@@ -1,6 +1,6 @@
 import os
-import tempfile
 import time
+import tempfile
 
 import numpy as np
 
