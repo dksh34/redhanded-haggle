@@ -83,7 +83,6 @@ train_handy.py          train HandyMechanics from cached OOF + base artifacts
 predict.py              offline inference (reads test/, writes predictions.csv)
 redhanded_weights.npz   exported NumPy weights
 redhanded_meta.json     exported metadata
-mobilenetv3_embed.onnx  bundled MobileNetV3 frame embedder for offline inference
 boosters/               native LightGBM / XGBoost / CatBoost files
 ```
 
@@ -123,11 +122,9 @@ the current directory, then:
    archives, whole-frame archives, or local video files) and/or
    `test/embeddings.npz` (keys by video ID, stem, or filename); embeddings
    whose width does not match the trained 1024-d features (for example
-   512-d CLIP vectors) are ignored by the old vision branch, and the frames
-   are passed through the bundled `mobilenetv3_embed.onnx` model with OpenCV
-   DNN to rebuild the 1024-d MobileNetV3 embeddings for that branch offline;
-   frame directories with more than one image per second are resampled to
-   1 FPS,
+   512-d CLIP vectors) are ignored by the old vision branch and the frames are
+   used there instead; frame directories with more than one image per second
+   are resampled to 1 FPS,
    - when `train/embeddings.npz` and `train/train.json` are present (the Haggle
      layout), a lightweight LightGBM model is trained offline at startup on
      the provided training CLIP vectors. It uses only NumPy, scikit-learn PCA,
