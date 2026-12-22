@@ -107,7 +107,7 @@ def frame_features(rgb_frames):
                 "hsv_histogram_distance": histogram_distance,
             }
         )
-        previous_gray = gray
+        previous_gray = gray,
         previous_hsv = hsv
 
     matrix = numpy.asarray(
