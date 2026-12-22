@@ -397,7 +397,7 @@ class HandyMechanicsPipeline:
         if duration <= 0 and len(record.get("features", [])) > 0:
             duration = float(len(record["features"]))
         probability = self.predict_probability(record)
-        threshold = float(self.handy.get("simple_threshold", 0.085))
+        threshold = float(self.handy.get("simple_threshold", 0.10))
         min_len = int(self.handy.get("simple_min_len", 2))
         smooth_window = int(self.handy.get("simple_smooth_window", 3))
         segments = decode_threshold(

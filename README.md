@@ -27,7 +27,7 @@ The final system has three layers:
      and a label-free test-time self-calibrator.
    - Sub-engines 19-20: probability calibration (Platt / isotonic) and a
      simple calibrated-probability threshold decoder (3 s moving-average
-     smoothing, threshold 0.085, minimum run length 2 s). The training code
+     smoothing, threshold 0.10, minimum run length 2 s). The training code
      also keeps a Numba Semi-Markov Viterbi evaluator for diagnostics.
 
 Five fold pipelines are trained with `GroupKFold` by person and averaged at
@@ -122,10 +122,17 @@ the current directory, then:
    archives, whole-frame archives, or local video files) and/or
    `test/embeddings.npz` (keys by video ID, stem, or filename); embeddings
    whose width does not match the trained 1024-d features (for example
-   512-d CLIP vectors) are ignored and the frames are used instead; frame
-   directories with more than one image per second are resampled to 1 FPS,
+   512-d CLIP vectors) are ignored by the old vision branch and the frames are
+   used there instead; frame directories with more than one image per second
+   are resampled to 1 FPS,
+   - when `train/embeddings.npz` and `train/train.json` are present (the Haggle
+     layout), a lightweight LightGBM model is trained offline at startup on
+     the provided training CLIP vectors. It uses only NumPy, scikit-learn PCA,
+     and LightGBM (never torch). Test CLIP vectors with the same width are
+     blended into the frames probability curve; if training vectors are absent
+     or widths differ, the CLIP branch is skipped automatically,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
-   calibration + simple threshold decoding (3 s smoothing, threshold 0.085,
+   calibration + simple threshold decoding (3 s smoothing, threshold 0.10,
    minimum run 2 s),
 4. writes `predictions.csv` next to `predict.py` with exactly the columns
    `id,start,end` (one row per predicted segment; videos with no segment have

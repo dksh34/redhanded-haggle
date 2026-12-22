@@ -299,7 +299,7 @@ def moving_average_smooth(probability, window=3):
     return np.clip(smoothed, 0.0, 1.0).astype(np.float32)
 
 
-def decode_threshold(probability, duration, threshold=0.085, min_len=2,
+def decode_threshold(probability, duration, threshold=0.10, min_len=2,
                      smooth_window=3):
     """Simple, stable decoder: smooth and threshold calibrated probabilities."""
     values = moving_average_smooth(probability, smooth_window).astype(
