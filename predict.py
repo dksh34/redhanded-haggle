@@ -1,4 +1,4 @@
-"""Offline prediction for RedHanded + HandyMechanics.
+"""Offline prediction for RedHanded + HandyMechanics (no torch needed).
 
 Default usage (Haggle style):
     python predict.py
@@ -528,11 +528,7 @@ def _train_clip_model(train_dir):
     for index, item in enumerate(train_items):
         if index % 2 != 0:
             continue
-        emb = item["embeddings"]
-        frames = emb.shape[0]
-        if frames > 20:
-            pick = np.linspace(0, frames - 1, 20).astype(np.int64)
-            emb = emb[pick]
+        emb = item["embeddings"][:20]
         emb = emb / (np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6)
         sample_parts.append(emb)
         if sum(part.shape[0] for part in sample_parts) >= 24000:
@@ -540,7 +536,7 @@ def _train_clip_model(train_dir):
     sample = np.concatenate(sample_parts, axis=0) if sample_parts else None
     if sample is None or sample.shape[0] < 8:
         return None
-    components = min(32, width)
+    components = min(16, width)
     try:
         pca = PCA(
             n_components=components, random_state=42, svd_solver="randomized"
@@ -564,12 +560,11 @@ def _train_clip_model(train_dir):
         n_estimators=250,
         learning_rate=0.05,
         num_leaves=31,
-        min_child_samples=100,
+        min_child_samples=50,
         colsample_bytree=0.7,
         subsample=0.9,
         subsample_freq=1,
         reg_lambda=5.0,
-        class_weight="balanced",
         random_state=42,
         n_jobs=max(1, min(8, os.cpu_count() or 4)),
         verbosity=-1,
@@ -594,7 +589,7 @@ def _train_clip_model(train_dir):
             % (len(train_items), validation_f1),
             file=sys.stderr,
         )
-        alpha = 0.07 + max(0.0, min(0.12, validation_f1 - 0.35)) * 0.5
+        alpha = 0.08 + max(0.0, min(0.10, validation_f1 - 0.35)) * 0.6
     else:
         print(
             "CLIP model trained on %d videos" % len(train_items),
@@ -1106,7 +1101,7 @@ def predict_record(record, test_dir=None):
                 )[:, 1].astype(np.float32)
                 if probability.size > 0:
                     clip_prob = _align_curve(clip_prob, probability.size)
-                    clip_prob = moving_average_smooth(clip_prob, 5)
+                    clip_prob = moving_average_smooth(clip_prob, 3)
                     alpha = float(clip_model["alpha"])
                     blended = (
                         (1.0 - alpha) * probability + alpha * clip_prob
