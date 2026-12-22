@@ -54,10 +54,6 @@ _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
 _CLIP_ALPHA_DEFAULT = 0.10
-_FRAME_EMBEDDER = None
-_FRAME_EMBEDDER_CHECKED = False
-_FRAME_EMBED_MEAN = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)
-_FRAME_EMBED_STD = np.asarray([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 def _natural_key(text):
@@ -540,7 +536,7 @@ def _train_clip_model(train_dir):
     sample = np.concatenate(sample_parts, axis=0) if sample_parts else None
     if sample is None or sample.shape[0] < 8:
         return None
-    components = min(16, width)
+    components = min(12, width)
     try:
         pca = PCA(
             n_components=components, random_state=42, svd_solver="randomized"
@@ -559,21 +555,24 @@ def _train_clip_model(train_dir):
     labels = np.concatenate(label_parts, axis=0).astype(np.int32)
     if np.unique(labels).size < 2:
         return None
-    model = lgb.LGBMClassifier(
-        objective="binary",
-        n_estimators=250,
-        learning_rate=0.05,
-        num_leaves=31,
-        min_child_samples=50,
-        colsample_bytree=0.7,
-        subsample=0.9,
-        subsample_freq=1,
-        reg_lambda=5.0,
-        random_state=42,
-        n_jobs=max(1, min(8, os.cpu_count() or 4)),
-        verbosity=-1,
-    )
-    model.fit(features, labels)
+    models = []
+    for seed in (42, 1, 2):
+        model = lgb.LGBMClassifier(
+            objective="binary",
+            n_estimators=180,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=20,
+            colsample_bytree=0.7,
+            subsample=0.9,
+            subsample_freq=1,
+            reg_lambda=10.0,
+            random_state=seed,
+            n_jobs=max(1, min(8, os.cpu_count() or 4)),
+            verbosity=-1,
+        )
+        model.fit(features, labels)
+        models.append(model)
     alpha = _CLIP_ALPHA_DEFAULT
     if valid_items:
         valid_curves = {}
@@ -583,7 +582,13 @@ def _train_clip_model(train_dir):
             item_features = _clip_embedding_features(
                 item["embeddings"], basis, components
             )
-            curve = model.predict_proba(item_features)[:, 1].astype(np.float32)
+            curve = np.mean(
+                [
+                    model.predict_proba(item_features)[:, 1]
+                    for model in models
+                ],
+                axis=0,
+            ).astype(np.float32)
             valid_curves[item["id"]] = curve
             truth_by_id[item["id"]] = item["segments"]
             durations[item["id"]] = item["duration"]
@@ -601,7 +606,7 @@ def _train_clip_model(train_dir):
         )
     print("CLIP blend weight %.3f" % alpha, file=sys.stderr)
     _CLIP_MODEL = {
-        "model": model,
+        "models": models,
         "pca": basis,
         "components": components,
         "dim": width,
@@ -976,59 +981,6 @@ def _fit_length(array, steps, width=None):
     return array[:steps]
 
 
-def _get_frame_embedder():
-    global _FRAME_EMBEDDER, _FRAME_EMBEDDER_CHECKED
-    if _FRAME_EMBEDDER_CHECKED:
-        return _FRAME_EMBEDDER
-    _FRAME_EMBEDDER_CHECKED = True
-    path = os.path.join(BASE_DIR, "mobilenetv3_embed.onnx")
-    if not os.path.isfile(path):
-        return None
-    try:
-        import cv2
-
-        _FRAME_EMBEDDER = cv2.dnn.readNetFromONNX(path)
-    except Exception:
-        _FRAME_EMBEDDER = None
-    return _FRAME_EMBEDDER
-
-
-def _frame_embeddings_onnx(frames):
-    """Run the exported MobileNetV3 embedder on RGB frames offline."""
-    net = _get_frame_embedder()
-    if net is None:
-        return None
-    try:
-        import cv2
-
-        array = np.asarray(frames)
-        if array.ndim != 4 or array.shape[0] == 0 or array.shape[3] < 3:
-            return None
-        outputs = []
-        for start in range(0, array.shape[0], 32):
-            chunk = array[start:start + 32, :, :, :3]
-            resized = []
-            for frame in chunk:
-                if frame.shape[0] != 160 or frame.shape[1] != 160:
-                    frame = cv2.resize(
-                        frame, (160, 160), interpolation=cv2.INTER_LINEAR
-                    )
-                resized.append(frame)
-            batch = np.stack(resized, axis=0).astype(np.float32) / 255.0
-            batch = (batch - _FRAME_EMBED_MEAN) / _FRAME_EMBED_STD
-            batch = np.transpose(batch, (0, 3, 1, 2)).astype(np.float32)
-            net.setInput(batch)
-            output = np.asarray(net.forward(), dtype=np.float32)
-            if output.ndim == 1:
-                output = output.reshape(1, -1)
-            outputs.append(output)
-        if not outputs:
-            return None
-        return np.concatenate(outputs, axis=0).astype(np.float32)
-    except Exception:
-        return None
-
-
 def predict_record(record, test_dir=None):
     """Predict segments for one video record. Returns (segments, info)."""
     base = _get_base()
@@ -1070,22 +1022,7 @@ def predict_record(record, test_dir=None):
                 emb = np.repeat(emb, steps, axis=0)
             emb = _fit_length(emb, steps, width=int(emb.shape[1]))
         else:
-            frame_source = frames
-            if frame_source.shape[0] != steps:
-                picked = np.clip(
-                    (np.arange(steps) * frame_source.shape[0]) // max(steps, 1),
-                    0,
-                    frame_source.shape[0] - 1,
-                )
-                frame_source = frame_source[picked]
-            frame_emb = _frame_embeddings_onnx(frame_source)
-            if frame_emb is not None and frame_emb.shape[0] > 0:
-                emb = _fit_length(
-                    frame_emb, steps, width=int(frame_emb.shape[1])
-                )
-                has_embed = True
-            else:
-                emb = np.zeros((steps, 1024), dtype=np.float32)
+            emb = np.zeros((steps, 1024), dtype=np.float32)
     elif has_embed:
         emb = np.asarray(embeddings, dtype=np.float32)
         if emb.ndim == 1:
@@ -1168,9 +1105,13 @@ def predict_record(record, test_dir=None):
                 clip_features = _clip_embedding_features(
                     clip_input, clip_model["pca"], clip_model["components"]
                 )
-                clip_prob = clip_model["model"].predict_proba(
-                    clip_features
-                )[:, 1].astype(np.float32)
+                clip_prob = np.mean(
+                    [
+                        model.predict_proba(clip_features)[:, 1]
+                        for model in clip_model["models"]
+                    ],
+                    axis=0,
+                ).astype(np.float32)
                 if probability.size > 0:
                     clip_prob = _align_curve(clip_prob, probability.size)
                     clip_prob = moving_average_smooth(clip_prob, 3)
