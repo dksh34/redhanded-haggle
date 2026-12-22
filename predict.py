@@ -4,7 +4,8 @@ Default usage (Haggle style):
     python predict.py
 
 Reads ``test/videos.csv`` (located next to this file or in the CWD), uses
-``test/embeddings.npz`` and ``test/frames/`` when present, and writes
+``test/embeddings.npz`` and ``test/frames/`` when present, trains a small
+CLIP-embedding model from ``train/embeddings.npz`` when available, and writes
 ``predictions.csv`` next to this file with columns ``id,start,end``.
 
 Optional single-video testing:
@@ -33,6 +34,7 @@ from extract_features import (  # noqa: E402
     enrich_context,
     video_features,
 )
+from handy_mechanics.decoding import decode_threshold  # noqa: E402
 from handy_mechanics.gold_crossref import embed_projection  # noqa: E402
 from handy_mechanics.pipeline import HandyMechanicsPipeline  # noqa: E402
 
@@ -46,6 +48,9 @@ _PROJECTION = None
 _EMBEDDINGS = None
 _EMBED_KEYS = None
 _WARNED_EMBED_DIM = False
+_CLIP_MODEL = None
+_CLIP_CHECKED = False
+_CLIP_ALPHA_DEFAULT = 0.10
 
 
 def _natural_key(text):
@@ -169,25 +174,19 @@ def read_videos_csv(path):
     return records
 
 
-def _load_embeddings(test_dir):
-    global _EMBEDDINGS, _EMBED_KEYS
-    if _EMBEDDINGS is not None:
-        return _EMBEDDINGS, _EMBED_KEYS
-    _EMBEDDINGS = {}
-    _EMBED_KEYS = {}
-    if not test_dir:
-        return _EMBEDDINGS, _EMBED_KEYS
-    path = os.path.join(test_dir, "embeddings.npz")
-    if not os.path.isfile(path):
-        return _EMBEDDINGS, _EMBED_KEYS
+def _read_embedding_store(path):
+    store = {}
+    keys = {}
+    if not path or not os.path.isfile(path):
+        return store, keys
     try:
         payload = np.load(path, allow_pickle=False)
     except Exception:
         try:
             payload = np.load(path, allow_pickle=True)
         except Exception as exc:
-            print("WARNING: cannot read embeddings.npz (%s)" % exc, file=sys.stderr)
-            return _EMBEDDINGS, _EMBED_KEYS
+            print("WARNING: cannot read %s (%s)" % (path, exc), file=sys.stderr)
+            return store, keys
     for key in payload.files:
         value = payload[key]
         try:
@@ -199,19 +198,18 @@ def _load_embeddings(test_dir):
                 array = np.asarray(value.tolist(), dtype=np.float32)
             except Exception:
                 continue
-        _EMBEDDINGS[key] = array
+        store[key] = array
         base = os.path.basename(str(key))
         stem = os.path.splitext(base)[0]
-        _EMBED_KEYS.setdefault(str(key), str(key))
-        _EMBED_KEYS.setdefault(str(key).strip(), str(key))
-        _EMBED_KEYS.setdefault(base, str(key))
-        _EMBED_KEYS.setdefault(stem, str(key))
-    return _EMBEDDINGS, _EMBED_KEYS
+        keys.setdefault(str(key), str(key))
+        keys.setdefault(str(key).strip(), str(key))
+        keys.setdefault(base, str(key))
+        keys.setdefault(stem, str(key))
+    return store, keys
 
 
-def lookup_embeddings(test_dir, video_id, raw_id, stem, filename="",
-                      file_stem=""):
-    store, keys = _load_embeddings(test_dir)
+def _lookup_store(store, keys, video_id, raw_id, stem, filename="",
+                  file_stem=""):
     if not store:
         return None
     candidates = [video_id, raw_id, stem]
@@ -225,13 +223,404 @@ def lookup_embeddings(test_dir, video_id, raw_id, stem, filename="",
             return store[candidate]
         if candidate in keys:
             return store[keys[candidate]]
-    # Flexible fallback: prefix match on stem.
     wanted = set([video_id, stem, file_stem]) - set([""])
     for key, value in store.items():
         key_stem = os.path.splitext(os.path.basename(str(key)))[0]
         if key_stem in wanted:
             return value
     return None
+
+
+def _load_embeddings(test_dir):
+    global _EMBEDDINGS, _EMBED_KEYS
+    if _EMBEDDINGS is not None:
+        return _EMBEDDINGS, _EMBED_KEYS
+    path = os.path.join(test_dir, "embeddings.npz") if test_dir else None
+    _EMBEDDINGS, _EMBED_KEYS = _read_embedding_store(path)
+    return _EMBEDDINGS, _EMBED_KEYS
+
+
+def lookup_embeddings(test_dir, video_id, raw_id, stem, filename="",
+                      file_stem=""):
+    store, keys = _load_embeddings(test_dir)
+    return _lookup_store(
+        store, keys, video_id, raw_id, stem, filename=filename,
+        file_stem=file_stem
+    )
+
+
+def _resolve_train_dir(explicit=None):
+    candidates = []
+    if explicit:
+        candidates.append(os.path.abspath(explicit))
+    candidates.append(os.path.join(BASE_DIR, "train"))
+    candidates.append(os.path.join(os.getcwd(), "train"))
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "embeddings.npz")):
+            return candidate
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "train.json")):
+            return candidate
+    return None
+
+
+def _rolling_stat(values, window, kind):
+    values = np.asarray(values, dtype=np.float64).reshape(-1)
+    if values.size == 0:
+        return values.astype(np.float32)
+    width = max(1, int(window))
+    width = min(width, int(values.size))
+    if width <= 1:
+        return values.astype(np.float32)
+    half = width // 2
+    padded = np.pad(values, (half, width - 1 - half), mode="edge")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, width)
+    if kind == "mean":
+        result = windows.mean(axis=1)
+    elif kind == "std":
+        result = windows.std(axis=1)
+    elif kind == "max":
+        result = windows.max(axis=1)
+    else:
+        result = windows.min(axis=1)
+    return np.asarray(result, dtype=np.float32).reshape(-1)
+
+
+def _rolling_matrix(matrix, window, kind):
+    matrix = np.asarray(matrix, dtype=np.float32)
+    output = np.empty_like(matrix, dtype=np.float32)
+    for column in range(matrix.shape[1]):
+        output[:, column] = _rolling_stat(matrix[:, column], window, kind)
+    return output
+
+
+def _lag_cosine(unit, lag):
+    steps = unit.shape[0]
+    output = np.zeros(steps, dtype=np.float32)
+    if steps > lag:
+        output[lag:] = np.sum(unit[lag:] * unit[:-lag], axis=1)
+    return output
+
+
+def _lag_l2(unit, lag):
+    steps = unit.shape[0]
+    output = np.zeros(steps, dtype=np.float32)
+    if steps > lag:
+        output[lag:] = np.linalg.norm(unit[lag:] - unit[:-lag], axis=1)
+    return output
+
+
+def _clip_embedding_features(value, pca, components=16):
+    embeddings = np.asarray(value, dtype=np.float32)
+    if embeddings.ndim == 1:
+        embeddings = embeddings.reshape(1, -1)
+    steps = embeddings.shape[0]
+    if steps < 2:
+        embeddings = np.repeat(embeddings, 2, axis=0)
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-6
+    unit = embeddings / norms
+    feats = [np.log1p(norms[:, 0]).astype(np.float32)[:, None]]
+    for lag in (1, 2, 3, 5, 10, 20):
+        feats.append(_lag_cosine(unit, lag)[:, None])
+    for lag in (1, 3, 10):
+        feats.append(_lag_l2(unit, lag)[:, None])
+    cosine1 = _lag_cosine(unit, 1)
+    distance1 = _lag_l2(unit, 1)
+    for window in (3, 7, 15, 31):
+        feats.append(_rolling_stat(cosine1, window, "mean")[:, None])
+        feats.append(_rolling_stat(cosine1, window, "std")[:, None])
+        feats.append(_rolling_stat(distance1, window, "mean")[:, None])
+        feats.append(_rolling_stat(distance1, window, "std")[:, None])
+    mean_vec = unit.mean(axis=0)
+    mean_vec = mean_vec / (np.linalg.norm(mean_vec) + 1e-6)
+    cosine_mean = (unit @ mean_vec).astype(np.float32)
+    distance_mean = np.linalg.norm(unit - mean_vec, axis=1).astype(np.float32)
+    feats.append(cosine_mean[:, None])
+    feats.append(distance_mean[:, None])
+    for window in (5, 15):
+        feats.append(_rolling_stat(cosine_mean, window, "mean")[:, None])
+        feats.append(_rolling_stat(distance_mean, window, "mean")[:, None])
+        feats.append(_rolling_stat(distance_mean, window, "std")[:, None])
+    median_c = float(np.median(cosine1))
+    median_d = float(np.median(distance1)) + 1e-4
+    feats.append((cosine1 - median_c)[:, None])
+    feats.append((distance1 / median_d - 1.0)[:, None])
+    for series in (cosine1, distance1, cosine_mean, distance_mean):
+        zscore = (series - series.mean()) / (series.std() + 1e-5)
+        rank = np.argsort(np.argsort(series)) / max(1, series.size - 1)
+        feats.append(zscore[:, None].astype(np.float32))
+        feats.append(rank[:, None].astype(np.float32))
+    if pca is not None:
+        width = min(int(components), unit.shape[1])
+        projected = (unit @ pca).astype(np.float32)[:, :width]
+        feats.append(projected)
+        delta1 = np.zeros_like(projected)
+        delta1[1:] = projected[1:] - projected[:-1]
+        delta3 = np.zeros_like(projected)
+        if projected.shape[0] > 3:
+            delta3[3:] = projected[3:] - projected[:-3]
+        feats.append(delta1)
+        feats.append(delta3)
+        centered = projected - projected.mean(axis=0, keepdims=True)
+        feats.append(centered)
+        for window in (5, 11, 21):
+            feats.append(_rolling_matrix(projected, window, "mean") - centered)
+            feats.append(_rolling_matrix(centered, window, "std"))
+        activity = np.abs(delta1).mean(axis=1)
+        for window in (5, 15):
+            feats.append(_rolling_stat(activity, window, "mean")[:, None])
+            feats.append(_rolling_stat(activity, window, "max")[:, None])
+    matrix = np.concatenate(feats, axis=1).astype(np.float32)
+    return matrix[:steps]
+
+
+def _clip_labels(segments, steps):
+    labels = np.zeros(int(steps), dtype=np.int32)
+    for start, end in segments or []:
+        lo = max(0, int(np.floor(float(start))))
+        hi = min(int(steps), int(np.ceil(float(end))))
+        if hi > lo:
+            labels[lo:hi] = 1
+    return labels
+
+
+def _clip_decode_f1(truth_by_id, curves, durations):
+    found = 0.0
+    predicted = 0.0
+    actual = 0.0
+    for video_id, curve in curves.items():
+        duration = float(durations.get(video_id, curve.size))
+        segments = []
+        if curve.size > 0 and duration > 0:
+            smoothed = _rolling_stat(curve, 3, "mean")
+            mask = smoothed[:min(smoothed.size, int(np.ceil(duration)))] >= 0.10
+            index = 0
+            length = mask.size
+            while index < length:
+                if not mask[index]:
+                    index += 1
+                    continue
+                end = index + 1
+                while end < length and mask[end]:
+                    end += 1
+                if end - index >= 2:
+                    segments.append([float(index), min(float(end), duration)])
+                index = end
+        truth = truth_by_id.get(video_id, [])
+        merged_truth = []
+        for start, end in sorted(
+            (max(0.0, float(s)), min(duration, float(e))) for s, e in truth
+        ):
+            if merged_truth and start <= merged_truth[-1][1]:
+                merged_truth[-1][1] = max(merged_truth[-1][1], end)
+            elif end > start:
+                merged_truth.append([start, end])
+        merged_pred = []
+        for start, end in segments:
+            if merged_pred and start <= merged_pred[-1][1]:
+                merged_pred[-1][1] = max(merged_pred[-1][1], end)
+            elif end > start:
+                merged_pred.append([start, end])
+        actual += sum(e - s for s, e in merged_truth)
+        predicted += sum(e - s for s, e in merged_pred)
+        for start, end in merged_pred:
+            for t_start, t_end in merged_truth:
+                overlap = min(end, t_end) - max(start, t_start)
+                if overlap > 0:
+                    found += overlap
+    total = actual + predicted
+    return (2.0 * found / total) if total > 0 else 0.0
+
+
+def _train_clip_model(train_dir):
+    """Train a lightweight LightGBM model on provided train CLIP embeddings."""
+    global _CLIP_MODEL, _CLIP_CHECKED
+    if _CLIP_CHECKED:
+        return _CLIP_MODEL
+    _CLIP_CHECKED = True
+    resolved = _resolve_train_dir(train_dir)
+    if not resolved:
+        return None
+    json_path = os.path.join(resolved, "train.json")
+    if not os.path.isfile(json_path):
+        parent_json = os.path.join(BASE_DIR, "train.json")
+        if os.path.isfile(parent_json):
+            json_path = parent_json
+        else:
+            return None
+    store, keys = _read_embedding_store(os.path.join(resolved, "embeddings.npz"))
+    if not store:
+        return None
+    try:
+        with open(json_path, "r", encoding="utf-8") as handle:
+            rows = json.load(handle)
+        if isinstance(rows, dict):
+            rows = rows.get("videos") or rows.get("data") or list(rows.values())
+    except Exception:
+        return None
+    if not isinstance(rows, list) or not rows:
+        return None
+    try:
+        from sklearn.decomposition import PCA
+        import lightgbm as lgb
+    except Exception:
+        return None
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        video_id = str(row.get("id") or row.get("video_id") or "")
+        if not video_id:
+            continue
+        value = _lookup_store(
+            store, keys, video_id, video_id, video_id,
+            filename=str(row.get("filename") or ""),
+            file_stem=str(row.get("file_stem") or ""),
+        )
+        if value is None:
+            continue
+        try:
+            array = np.asarray(value, dtype=np.float32)
+        except Exception:
+            continue
+        if array.ndim == 1:
+            array = array.reshape(1, -1)
+        if array.ndim != 2 or array.shape[0] == 0 or array.shape[1] < 4:
+            continue
+        if array.shape[0] == 1 and float(row.get("duration") or 0) > 1:
+            array = np.repeat(array, max(1, int(round(float(row["duration"])))), axis=0)
+        if not np.all(np.isfinite(array)):
+            array = np.nan_to_num(array, nan=0.0, posinf=0.0, neginf=0.0)
+        labels = _clip_labels(row.get("segments") or [], array.shape[0])
+        items.append({
+            "id": video_id,
+            "person": str(row.get("person") or ""),
+            "duration": float(row.get("duration") or array.shape[0]),
+            "segments": row.get("segments") or [],
+            "embeddings": array.astype(np.float32),
+            "labels": labels,
+        })
+    if len(items) < 4:
+        return None
+    width = int(items[0]["embeddings"].shape[1])
+    items = [item for item in items if item["embeddings"].shape[1] == width]
+    if len(items) < 4:
+        return None
+    # Group split by person for a quick internal check of embedding strength.
+    persons = sorted(set(item["person"] for item in items if item["person"]))
+    train_items = items
+    valid_items = []
+    if len(persons) >= 10 and len(items) >= 20:
+        rng = np.random.RandomState(42)
+        order = rng.permutation(len(persons))
+        cut = max(2, int(0.2 * len(persons)))
+        valid_persons = set(persons[int(order[k])] for k in order[:cut])
+        train_items = [item for item in items if item["person"] not in valid_persons]
+        valid_items = [item for item in items if item["person"] in valid_persons]
+        if not train_items or not valid_items:
+            train_items = items
+            valid_items = []
+    # Fit a compact PCA projection from normalized training embeddings.
+    sample_parts = []
+    for index, item in enumerate(train_items):
+        if index % 2 != 0:
+            continue
+        emb = item["embeddings"][:20]
+        emb = emb / (np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6)
+        sample_parts.append(emb)
+        if sum(part.shape[0] for part in sample_parts) >= 24000:
+            break
+    sample = np.concatenate(sample_parts, axis=0) if sample_parts else None
+    if sample is None or sample.shape[0] < 8:
+        return None
+    components = min(16, width)
+    try:
+        pca = PCA(
+            n_components=components, random_state=42, svd_solver="randomized"
+        ).fit(sample)
+        basis = pca.components_.T.astype(np.float32)
+    except Exception:
+        return None
+    feature_parts = []
+    label_parts = []
+    for item in train_items:
+        feature_parts.append(
+            _clip_embedding_features(item["embeddings"], basis, components)
+        )
+        label_parts.append(item["labels"])
+    features = np.concatenate(feature_parts, axis=0).astype(np.float32)
+    labels = np.concatenate(label_parts, axis=0).astype(np.int32)
+    if np.unique(labels).size < 2:
+        return None
+    model = lgb.LGBMClassifier(
+        objective="binary",
+        n_estimators=250,
+        learning_rate=0.05,
+        num_leaves=31,
+        min_child_samples=50,
+        colsample_bytree=0.7,
+        subsample=0.9,
+        subsample_freq=1,
+        reg_lambda=5.0,
+        random_state=42,
+        n_jobs=max(1, min(8, os.cpu_count() or 4)),
+        verbosity=-1,
+    )
+    model.fit(features, labels)
+    alpha = _CLIP_ALPHA_DEFAULT
+    if valid_items:
+        valid_curves = {}
+        truth_by_id = {}
+        durations = {}
+        for item in valid_items:
+            item_features = _clip_embedding_features(
+                item["embeddings"], basis, components
+            )
+            curve = model.predict_proba(item_features)[:, 1].astype(np.float32)
+            valid_curves[item["id"]] = curve
+            truth_by_id[item["id"]] = item["segments"]
+            durations[item["id"]] = item["duration"]
+        validation_f1 = _clip_decode_f1(truth_by_id, valid_curves, durations)
+        print(
+            "CLIP model trained on %d videos; held-person F1 %.3f"
+            % (len(train_items), validation_f1),
+            file=sys.stderr,
+        )
+        alpha = 0.08 + max(0.0, min(0.10, validation_f1 - 0.35)) * 0.6
+    else:
+        print(
+            "CLIP model trained on %d videos" % len(train_items),
+            file=sys.stderr,
+        )
+    print("CLIP blend weight %.3f" % alpha, file=sys.stderr)
+    _CLIP_MODEL = {
+        "model": model,
+        "pca": basis,
+        "components": components,
+        "dim": width,
+        "alpha": float(max(0.05, min(0.18, alpha))),
+    }
+    return _CLIP_MODEL
+
+
+def _get_clip_model(train_dir=None):
+    if not _CLIP_CHECKED:
+        return _train_clip_model(train_dir)
+    return _CLIP_MODEL
+
+
+def _align_curve(values, steps):
+    values = np.asarray(values, dtype=np.float32).reshape(-1)
+    if values.size == 0:
+        return np.zeros(int(steps), dtype=np.float32)
+    if values.size == int(steps):
+        return values
+    if values.size > int(steps):
+        return values[:int(steps)]
+    result = np.empty(int(steps), dtype=np.float32)
+    result[:values.size] = values
+    result[values.size:] = values[-1]
+    return result
 
 
 def _usable_embeddings(value, expected_dim):
@@ -584,7 +973,7 @@ def predict_record(record, test_dir=None):
     """Predict segments for one video record. Returns (segments, info)."""
     base = _get_base()
     handy = _get_handy()
-    embeddings = lookup_embeddings(
+    raw_embeddings = lookup_embeddings(
         test_dir,
         record["video_id"],
         record["raw_id"],
@@ -592,6 +981,7 @@ def predict_record(record, test_dir=None):
         filename=record.get("filename", ""),
         file_stem=record.get("file_stem", ""),
     )
+    embeddings = raw_embeddings
     if embeddings is not None:
         embeddings = _usable_embeddings(
             embeddings, int(base.weights["pca_mean"].shape[0])
@@ -684,11 +1074,60 @@ def predict_record(record, test_dir=None):
     segments, probability = handy.predict(
         record_data, gate_probability=gate_probability
     )
+    clip_used = False
+    clip_alpha = 0.0
+    clip_mean = 0.0
+    clip_model = _get_clip_model()
+    if clip_model is not None and raw_embeddings is not None:
+        try:
+            clip_input = np.asarray(raw_embeddings, dtype=np.float32)
+            if clip_input.ndim == 1:
+                clip_input = clip_input.reshape(1, -1)
+            if (
+                clip_input.ndim == 2
+                and clip_input.size > 0
+                and clip_input.shape[1] == clip_model["dim"]
+            ):
+                if clip_input.shape[0] == 1 and probability.size > 1:
+                    clip_input = np.repeat(clip_input, probability.size, axis=0)
+                clip_features = _clip_embedding_features(
+                    clip_input, clip_model["pca"], clip_model["components"]
+                )
+                clip_prob = clip_model["model"].predict_proba(
+                    clip_features
+                )[:, 1].astype(np.float32)
+                if probability.size > 0:
+                    clip_prob = _align_curve(clip_prob, probability.size)
+                    alpha = float(clip_model["alpha"])
+                    blended = (
+                        (1.0 - alpha) * probability + alpha * clip_prob
+                    ).astype(np.float32)
+                    use_min_len = int(handy.handy.get("simple_min_len", 2))
+                    use_window = int(handy.handy.get("simple_smooth_window", 3))
+                    segments = decode_threshold(
+                        blended,
+                        effective_duration,
+                        threshold=float(handy.handy.get("simple_threshold", 0.10)),
+                        min_len=use_min_len,
+                        smooth_window=use_window,
+                    )
+                    clip_used = True
+                    clip_alpha = alpha
+                    clip_mean = float(np.mean(clip_prob))
+        except Exception as exc:
+            print(
+                "WARNING: CLIP blend skipped for %s (%s)"
+                % (record.get("video_id"), exc),
+                file=sys.stderr,
+            )
     return segments, {
         "gate": float(gate_probability),
         "frames": int(tabular.shape[0]),
         "has_embed": bool(has_embed),
         "probability_mean": float(np.mean(probability)) if probability.size else 0.0,
+        "clip_blend": bool(clip_used),
+        "clip_alpha": float(clip_alpha),
+        "clip_mean": float(clip_mean),
     }
 
 
@@ -727,6 +1166,7 @@ def parse_args(argv=None):
     parser.add_argument("--video", default=None, help="Single local video file")
     parser.add_argument("--duration", type=float, default=None)
     parser.add_argument("--test-dir", default=None)
+    parser.add_argument("--train-dir", default=None)
     parser.add_argument("--input", default=None, help="CSV metadata path")
     parser.add_argument("--output", default=None)
     parser.add_argument("--limit", type=int, default=None)
@@ -765,6 +1205,7 @@ def main(argv=None):
     records = read_videos_csv(csv_path)
     if args.limit:
         records = records[: int(args.limit)]
+    _train_clip_model(args.train_dir)
     rows = []
     failures = 0
     for record in records:

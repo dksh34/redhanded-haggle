@@ -686,7 +686,7 @@ def train_handy(base_dir=".", seed=42):
         "fold_count": len(fold_meta),
         "folds": fold_meta,
         "decoder_params": tuned["semi_markov_params"],
-        "simple_threshold": 0.085,
+        "simple_threshold": 0.10,
         "simple_min_len": 2,
         "simple_smooth_window": 3,
         "gate_threshold": tuned["gate_threshold"],
