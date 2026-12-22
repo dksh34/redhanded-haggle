@@ -54,6 +54,10 @@ _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
 _CLIP_ALPHA_DEFAULT = 0.10
+_FRAME_EMBEDDER = None
+_FRAME_EMBEDDER_CHECKED = False
+_FRAME_EMBED_MEAN = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)
+_FRAME_EMBED_STD = np.asarray([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 def _natural_key(text):
@@ -972,6 +976,59 @@ def _fit_length(array, steps, width=None):
     return array[:steps]
 
 
+def _get_frame_embedder():
+    global _FRAME_EMBEDDER, _FRAME_EMBEDDER_CHECKED
+    if _FRAME_EMBEDDER_CHECKED:
+        return _FRAME_EMBEDDER
+    _FRAME_EMBEDDER_CHECKED = True
+    path = os.path.join(BASE_DIR, "mobilenetv3_embed.onnx")
+    if not os.path.isfile(path):
+        return None
+    try:
+        import cv2
+
+        _FRAME_EMBEDDER = cv2.dnn.readNetFromONNX(path)
+    except Exception:
+        _FRAME_EMBEDDER = None
+    return _FRAME_EMBEDDER
+
+
+def _frame_embeddings_onnx(frames):
+    """Run the exported MobileNetV3 embedder on RGB frames offline."""
+    net = _get_frame_embedder()
+    if net is None:
+        return None
+    try:
+        import cv2
+
+        array = np.asarray(frames)
+        if array.ndim != 4 or array.shape[0] == 0 or array.shape[3] < 3:
+            return None
+        outputs = []
+        for start in range(0, array.shape[0], 32):
+            chunk = array[start:start + 32, :, :, :3]
+            resized = []
+            for frame in chunk:
+                if frame.shape[0] != 160 or frame.shape[1] != 160:
+                    frame = cv2.resize(
+                        frame, (160, 160), interpolation=cv2.INTER_LINEAR
+                    )
+                resized.append(frame)
+            batch = np.stack(resized, axis=0).astype(np.float32) / 255.0
+            batch = (batch - _FRAME_EMBED_MEAN) / _FRAME_EMBED_STD
+            batch = np.transpose(batch, (0, 3, 1, 2)).astype(np.float32)
+            net.setInput(batch)
+            output = np.asarray(net.forward(), dtype=np.float32)
+            if output.ndim == 1:
+                output = output.reshape(1, -1)
+            outputs.append(output)
+        if not outputs:
+            return None
+        return np.concatenate(outputs, axis=0).astype(np.float32)
+    except Exception:
+        return None
+
+
 def predict_record(record, test_dir=None):
     """Predict segments for one video record. Returns (segments, info)."""
     base = _get_base()
@@ -1013,7 +1070,22 @@ def predict_record(record, test_dir=None):
                 emb = np.repeat(emb, steps, axis=0)
             emb = _fit_length(emb, steps, width=int(emb.shape[1]))
         else:
-            emb = np.zeros((steps, 1024), dtype=np.float32)
+            frame_source = frames
+            if frame_source.shape[0] != steps:
+                picked = np.clip(
+                    (np.arange(steps) * frame_source.shape[0]) // max(steps, 1),
+                    0,
+                    frame_source.shape[0] - 1,
+                )
+                frame_source = frame_source[picked]
+            frame_emb = _frame_embeddings_onnx(frame_source)
+            if frame_emb is not None and frame_emb.shape[0] > 0:
+                emb = _fit_length(
+                    frame_emb, steps, width=int(frame_emb.shape[1])
+                )
+                has_embed = True
+            else:
+                emb = np.zeros((steps, 1024), dtype=np.float32)
     elif has_embed:
         emb = np.asarray(embeddings, dtype=np.float32)
         if emb.ndim == 1:
