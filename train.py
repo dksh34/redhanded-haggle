@@ -117,6 +117,10 @@ def load_data(cache_path, embed_path="embed_cache.pkl"):
             soft_labels = video_frame["label_fraction"].to_numpy(
                 dtype=np.float32
             )
+            if not np.all(np.isfinite(soft_labels)):
+                soft_labels = np.where(
+                    np.isfinite(soft_labels), soft_labels, labels
+                ).astype(np.float32)
         else:
             soft_labels = labels.copy()
         original_duration = float(video_frame["duration"].iloc[0])
