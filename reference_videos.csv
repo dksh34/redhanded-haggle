@@ -1,0 +1,31 @@
+id,category,person,duration,slack_seconds,slack_fraction,video_url,segments
+bb773f5b,good,2c6e2f,0.083333,0.0,0.0,https://lapse-legacy.hackclub-assets.com/timelapses/ooEYv5jSBMjC/timelapse-ooEYv5jSBMjC.mp4,[]
+527af288,good,50b127,8.0,0.0,0.0,https://lookout.hackclub.com/api/media/9447d79c-1b74-408f-84be-ce102463415b/video.mp4,[]
+bbb66420,good,424737,14.875,0.0,0.0,https://lapse-legacy.hackclub-assets.com/timelapses/asg9eSkD9YDo/timelapse-asg9eSkD9YDo.mp4,[]
+c28c6bc4,good,955c60,23.0,0.0,0.0,https://lookout.hackclub.com/api/media/9fa2b8d8-4a1a-4d60-ad55-8e53bace9729/video.mp4,[]
+c5c5f490,good,e9e2c4,31.791667,0.0,0.0,https://lapse-legacy.hackclub-assets.com/timelapses/nl2NA0lvlzuX/timelapse-nl2NA0lvlzuX.mp4,[]
+d72c2bee,good,d93efc,42.834,0.0,0.0,https://lookout.hackclub.com/api/media/f9515d8d-78b7-4f4d-84c1-c1f2b4d1c5da/video.mp4,[]
+9b647c7a,good,403e53,57.0,0.0,0.0,https://lookout.hackclub.com/api/media/0abf46f6-9574-42e6-8235-609c161c5eb1/video.mp4,[]
+202236fa,good,1849a3,74.291667,0.0,0.0,https://lapse-legacy.hackclub-assets.com/timelapses/ouNoZIMVxgzg/timelapse-ouNoZIMVxgzg.mp4,[]
+97746597,good,98ddc7,114.166667,0.0,0.0,https://lapse-legacy.hackclub-assets.com/timelapses/7RpF85sfZ0aq/timelapse-7RpF85sfZ0aq.mp4,[]
+6a063da2,good,98ddc7,703.416667,0.0,0.0,https://lapse-legacy.hackclub-assets.com/timelapses/FGeJOVCdm7NO/timelapse-FGeJOVCdm7NO.mp4,[]
+910598e0,good_half_bad,a0b2d8,128.791667,0.041,0.000318,https://lapse-legacy.hackclub-assets.com/timelapses/hP9rtRufaFy2/timelapse-hP9rtRufaFy2.mp4,"[[47.618, 47.659]]"
+c540085f,good_half_bad,a0b2d8,143.625,2.0,0.013925,https://lapse-legacy.hackclub-assets.com/timelapses/5z9_3PzRFlQH/timelapse-5z9_3PzRFlQH.mp4,"[[0, 2]]"
+ece83870,good_half_bad,aed42e,93.667,2.348,0.025068,https://lookout.hackclub.com/api/media/d9ce84c3-cd80-437c-99b8-343274571efb/video.mp4,"[[86.376, 88.724]]"
+e3216121,good_half_bad,372966,37.416992,1.474,0.039394,https://lapse-legacy.hackclub-assets.com/timelapses/sF8gYjoQnEIv/timelapse-sF8gYjoQnEIv.mp4,"[[25.292, 26.766]]"
+14067967,good_half_bad,ea7e3e,32.5,2.016,0.062031,https://lapse-legacy.hackclub-assets.com/timelapses/8k5EkG37gJ42/timelapse-8k5EkG37gJ42.mp4,"[[1.899, 3.915]]"
+caa70cf1,good_half_bad,d243b8,60.25,5.375,0.089212,https://lapse-legacy.hackclub-assets.com/timelapses/rS4G814ZiFow/timelapse-rS4G814ZiFow.mp4,"[[3.63, 8.38], [59.625, 60.25]]"
+1885a0d5,good_half_bad,7c4695,66.0,9.318,0.141182,https://lookout.hackclub.com/api/media/024a6e2a-14e8-4cf7-a985-130ec0cb9418/video.mp4,"[[27.009, 36.327]]"
+ce650490,good_half_bad,e2cc71,181.083008,34.9,0.192729,https://lapse-legacy.hackclub-assets.com/timelapses/F-DGn3zhkK1w/timelapse-F-DGn3zhkK1w.mp4,"[[23, 30.6], [38, 39.2], [42.8, 45.2], [51.8, 53.3], [54, 76.2]]"
+5cd6d2a7,good_half_bad,d243b8,1.791667,0.52,0.290233,https://lapse-legacy.hackclub-assets.com/timelapses/tsXIUrjplzFl/timelapse-tsXIUrjplzFl.mp4,"[[0, 0.52]]"
+fb906e70,good_half_bad,e2cc71,15.0,7.491,0.4994,https://lookout.hackclub.com/api/media/46e045c6-2596-4dd4-96e8-8a692fc37701/video.mp4,"[[0.456, 3.073], [3.362, 6.657], [13.421, 15]]"
+434dc48d,bad,44791a,7.0,3.522,0.503143,https://lookout.hackclub.com/api/media/f47c1eb0-1a62-49f4-ab7d-4e6a7ae562fb/video.mp4,"[[0.341, 1.316], [2.201, 3.316], [3.817, 5.249]]"
+f2950f4f,bad,f23088,113.583008,64.662,0.569293,https://lapse-legacy.hackclub-assets.com/timelapses/fc6asuvSEQ99/timelapse-fc6asuvSEQ99.mp4,"[[48.921, 113.583]]"
+b781071d,bad,f5be52,24.208333,15.498,0.640193,https://lapse-legacy.hackclub-assets.com/timelapses/XT6zPeIm-XfZ/timelapse-XT6zPeIm-XfZ.mp4,"[[2.249, 12.81], [19.271, 24.208]]"
+454cbddd,bad,18ec44,78.0,59.999,0.769218,https://lookout.hackclub.com/api/media/ce42f06a-78d3-4d52-bcc8-642a80bbdee7/video.mp4,"[[16.334, 55.03], [56.513, 77.816]]"
+2e32e8c8,bad,76e5df,35.0,29.0,0.828571,https://lookout.hackclub.com/api/media/b90fb59b-69e7-4c92-b15f-4c068753d6b6/video.mp4,"[[0, 29]]"
+244b91cb,bad,56a8bb,0.5,0.45,0.9,https://lapse-legacy.hackclub-assets.com/timelapses/vIy98cgGjlX0/timelapse-vIy98cgGjlX0.mp4,"[[0.05, 0.5]]"
+7760d295,bad,2c6e2f,2.0,1.959,0.9795,https://lapse-legacy.hackclub-assets.com/timelapses/XmnUg7NlfMSJ/timelapse-XmnUg7NlfMSJ.mp4,"[[0.041, 2]]"
+68e61627,bad,432a84,1.0,0.997,0.997,https://lookout.hackclub.com/api/media/6e900659-a9ba-417d-a63d-8af7117f7397/video.mp4,"[[0.003, 1]]"
+22bf38e9,bad,1e2da0,11.0,11.0,1.0,https://lookout.hackclub.com/api/media/9efcfc8a-33a4-4ae1-8bc1-5b4d5e7ad3f5/video.mp4,"[[0, 11]]"
+daaf90e7,bad,ab3772,206.0,206.0,1.0,https://lookout.hackclub.com/api/media/0c85ad39-e8f0-4bab-a2f3-1fd777166f0d/video.mp4,"[[0, 206]]"

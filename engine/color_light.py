@@ -114,17 +114,17 @@ def frame_features(rgb_frames):
         [[row[key] for key in row] for row in rows],
         dtype=numpy.float32,
     )
-    keys = list(rows[0].keys()) if rows else []
-    motion_index = keys.index("motion") if keys else 0
-    raw_motion = matrix[:, motion_index].copy() if rows else numpy.zeros(0)
     if matrix.shape[0]:
         median = numpy.median(matrix, axis=0)
         matrix = matrix - median
+
+    keys = list(rows[0].keys()) if rows else []
+    motion_index = keys.index("motion") if keys else 0
     motion = matrix[:, motion_index] if rows else numpy.zeros(0)
     burst_10 = rolling_burstiness(motion, 10)
     burst_30 = rolling_burstiness(motion, 30)
-    # Static pauses use the original motion scale, not median-centred values.
-    static_pause = consecutive_static_pause(raw_motion, motion_threshold=0.01)
+    # Keep the centred-motion definition used by the saved feature cache.
+    static_pause = consecutive_static_pause(motion, motion_threshold=0.01)
 
     for index, row in enumerate(rows):
         row["burstiness_10s"] = float(burst_10[index])

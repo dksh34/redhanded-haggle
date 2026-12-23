@@ -104,7 +104,7 @@ EMBED_SIZE = 160
 EMBED_DIMS = 1024
 EMBED_DTYPE = np.float16
 DEFAULT_WORKERS = 6
-CHECKPOINT_EVERY = 10
+CHECKPOINT_EVERY = 50
 SCREEN_CHECKPOINT_EVERY = 500
 REQUEST_TIMEOUT = (10, 60)
 DEFAULT_TOTAL_VIDEOS = 1500
@@ -751,6 +751,26 @@ def build_features_cache(
             cached = cached[
                 cached["video_id"].astype(str).isin(selected_ids)
             ].reset_index(drop=True)
+    if not cached.empty and "second" in cached.columns:
+        # Older caches only have binary labels; add fractional labels so a
+        # resumed run can concatenate old and new rows safely.
+        if (
+            "label_fraction" not in cached.columns
+            or bool(cached["label_fraction"].isna().any())
+        ):
+            lookup = {str(r["id"]): r for r in records}
+            fractions = np.zeros(len(cached), dtype=np.float32)
+            for row_index, (video_id, second) in enumerate(
+                zip(cached["video_id"].astype(str), cached["second"].astype(int))
+            ):
+                record = lookup.get(video_id)
+                if record is None:
+                    continue
+                use_duration = safe_duration(record)
+                fractions[row_index] = label_second_fraction(
+                    record.get("segments") or [], int(second), use_duration
+                )
+            cached["label_fraction"] = fractions
     screens = {}
     if os.path.exists(screen_path):
         with open(screen_path, "rb") as handle:
@@ -809,8 +829,8 @@ def build_features_cache(
     def _guarded(record, worker_index):
         return _process_record(
             record, session, embedder,
-            local_frames, worker_index, max(1, workers), embed_lock
-        ) 
+            local_frames, worker_index, min(4, max(1, workers)), embed_lock
+        )
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(

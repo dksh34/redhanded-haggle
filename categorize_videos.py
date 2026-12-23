@@ -12,6 +12,7 @@ temporal segmentation predictor.
 
 import argparse
 import json
+import os
 
 import numpy as np
 import pandas as pd
@@ -77,52 +78,236 @@ def build_category_table(metadata_path, extracted_ids=None):
     return pd.DataFrame(rows)
 
 
-def video_feature_matrix(cache_path, video_ids):
-    """Build one summary vector per video from the per-second feature cache."""
-    frame = pd.read_pickle(cache_path)
-    frame_ids = set(frame["video_id"].astype(str))
-    wanted = set(str(video_id) for video_id in video_ids)
-    columns = [
-        column
-        for column in FEATURE_COLS + TEMPORAL_COLS
-        if column in frame.columns
+def select_reference_videos(category_table, metadata_path=None, per_category=10):
+    """Pick deterministic reference videos across each category."""
+    records = {}
+    if metadata_path and os.path.isfile(metadata_path):
+        with open(metadata_path, "r") as handle:
+            for record in json.load(handle):
+                records[str(record.get("id", ""))] = record
+    pool = category_table[category_table["extracted"].astype(bool)]
+    rows = []
+    for category in CATEGORIES:
+        part = pool[pool["category"] == category].copy()
+        part = part.sort_values(
+            ["slack_fraction", "duration", "id"]
+        ).reset_index(drop=True)
+        if part.empty:
+            continue
+        if len(part) <= int(per_category):
+            chosen = part
+        else:
+            positions = np.linspace(
+                0, len(part) - 1, int(per_category)
+            ).round().astype(int)
+            chosen = part.iloc[np.unique(positions)]
+        for _, row in chosen.iterrows():
+            record = records.get(str(row["id"]), {})
+            rows.append(
+                {
+                    "id": str(row["id"]),
+                    "category": str(row["category"]),
+                    "person": str(row["person"]),
+                    "duration": float(row["duration"]),
+                    "slack_seconds": float(row["slack_seconds"]),
+                    "slack_fraction": float(row["slack_fraction"]),
+                    "video_url": str(record.get("video_url", "")),
+                    "segments": json.dumps(record.get("segments") or []),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+MOTION_BINS = (0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.4, 0.7, 1.01)
+
+
+def _longest_true_run(mask):
+    best = 0
+    current = 0
+    for value in np.asarray(mask, dtype=bool).reshape(-1):
+        if value:
+            current += 1
+            if current > best:
+                best = current
+        else:
+            current = 0
+    return float(best)
+
+
+def extra_video_features(group, duration):
+    """Activity-shape features that separate good and partially bad videos."""
+    motion = group["motion"].to_numpy(dtype=np.float32)
+    motion = np.nan_to_num(motion, nan=0.0, posinf=0.0, neginf=0.0)
+    steps = max(int(motion.shape[0]), 1)
+    features = []
+    histogram, _ = np.histogram(np.clip(motion, 0.0, 1.0), bins=MOTION_BINS)
+    features.extend((histogram / float(steps)).astype(np.float32).tolist())
+    for threshold in (0.005, 0.01, 0.02, 0.05, 0.1, 0.2):
+        low = motion <= threshold
+        features.append(float(low.mean()))
+        features.append(float((~low).mean()))
+    for threshold in (0.005, 0.01, 0.05, 0.1):
+        low = motion <= threshold
+        features.append(_longest_true_run(low) / float(steps))
+        features.append(_longest_true_run(~low) / float(steps))
+    for threshold in (0.01, 0.05, 0.1):
+        active = motion > threshold
+        if steps > 1:
+            starts = int(
+                np.sum(active & ~np.roll(active, 1))
+            )
+        else:
+            starts = int(active.sum())
+        features.append(float(starts) / float(steps))
+    centered = motion - float(motion.mean())
+    denom = float(np.dot(centered, centered)) + 1e-8
+    for lag in (1, 3, 5, 10, 30):
+        if steps > lag:
+            features.append(
+                float(np.dot(centered[lag:], centered[:-lag]) / denom)
+            )
+        else:
+            features.append(0.0)
+    features.extend(
+        [
+            float(np.log1p(max(float(duration), 0.0))),
+            float(steps),
+            float(duration),
+            float(motion.mean()),
+            float(np.percentile(motion, 99)),
+        ]
+    )
+    if steps > 1:
+        positions = np.linspace(0.0, 1.0, steps, dtype=np.float32)
+        weights = motion + 1e-6
+        features.append(
+            float(np.sum(positions * weights) / np.sum(weights))
+        )
+    else:
+        features.append(0.0)
+    return np.asarray(features, dtype=np.float32)
+
+
+def video_category_features(group, duration=None):
+    """Build one feature vector for one video frame table."""
+    group = group.sort_values("second").reset_index(drop=True)
+    try:
+        group = enrich_context(group.copy())
+    except Exception:
+        group = group.copy()
+    columns = []
+    for column in FEATURE_COLS + TEMPORAL_COLS:
+        if column in group.columns and column not in columns:
+            columns.append(column)
+    scalar_cols = [
+        column for column in FEATURE_COLS if column in group.columns
     ]
+    temporal_cols = [
+        column for column in TEMPORAL_COLS if column in group.columns
+    ]
+    if not columns or not scalar_cols or "motion" not in group.columns:
+        return None
+    matrix = group[columns].to_numpy(dtype=np.float32)
+    matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
+    if matrix.shape[0] == 0:
+        return None
+    scalars = np.nan_to_num(
+        group[scalar_cols].to_numpy(dtype=np.float32), nan=0.0
+    )
+    temporal = (
+        np.nan_to_num(
+            group[temporal_cols].to_numpy(dtype=np.float32), nan=0.0
+        )
+        if temporal_cols
+        else np.zeros((matrix.shape[0], 0), dtype=np.float32)
+    )
+    if duration is None:
+        if "duration" in group.columns:
+            duration = float(group["duration"].iloc[0])
+        else:
+            duration = float(matrix.shape[0])
+    duration = float(duration)
+    summary = video_summary(scalars, temporal, duration)
+    quantiles = np.quantile(
+        matrix, [0.05, 0.25, 0.5, 0.75, 0.95], axis=0
+    ).reshape(-1)
+    extra = extra_video_features(group, duration)
+    return np.concatenate(
+        [summary, quantiles, extra]
+    ).astype(np.float32)
+
+
+def video_feature_matrix(cache_path, video_ids):
+    """Build one feature vector per video from the per-second feature cache."""
+    frame = pd.read_pickle(cache_path)
+    wanted = set(str(video_id) for video_id in video_ids)
     rows = []
     kept_ids = []
     for video_id, group in frame.groupby("video_id", sort=False):
         video_id = str(video_id)
-        if video_id not in wanted or video_id not in frame_ids:
+        if video_id not in wanted:
             continue
-        group = group.sort_values("second").reset_index(drop=True)
-        try:
-            group = enrich_context(group.copy())
-        except Exception:
-            group = group.copy()
-        matrix = group[columns].to_numpy(dtype=np.float32)
-        scalar_cols = [
-            column for column in FEATURE_COLS if column in group.columns
-        ]
-        temporal_cols = [
-            column for column in TEMPORAL_COLS if column in group.columns
-        ]
-        scalars = group[scalar_cols].to_numpy(dtype=np.float32)
-        temporal = group[temporal_cols].to_numpy(dtype=np.float32)
-        duration = (
-            float(group["duration"].iloc[0])
-            if "duration" in group.columns
-            else float(len(group))
-        )
-        summary = video_summary(scalars, temporal, duration)
-        quantiles = np.quantile(
-            matrix,
-            [0.05, 0.25, 0.5, 0.75, 0.95],
-            axis=0,
-        ).reshape(-1)
-        rows.append(np.concatenate([summary, quantiles]).astype(np.float32))
+        features = video_category_features(group)
+        if features is None:
+            continue
+        rows.append(features)
         kept_ids.append(video_id)
     if not rows:
         return np.zeros((0, 1), dtype=np.float32), []
     return np.vstack(rows), kept_ids
+
+
+def _category_lgbm_params(seed, max_trees):
+    return {
+        "objective": "multiclass",
+        "num_class": 3,
+        "n_estimators": int(max_trees),
+        "learning_rate": 0.04,
+        "num_leaves": 31,
+        "min_child_samples": 15,
+        "subsample": 0.9,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.6,
+        "class_weight": "balanced",
+        "reg_lambda": 5.0,
+        "random_state": int(seed),
+        "n_jobs": 8,
+        "verbosity": -1,
+    }
+
+
+def category_metrics(labels, probabilities):
+    from sklearn.metrics import f1_score, log_loss
+
+    predictions = np.asarray(probabilities).argmax(axis=1)
+    accuracy = float((predictions == labels).mean())
+    macro_f1 = float(f1_score(labels, predictions, average="macro"))
+    try:
+        logloss = float(log_loss(labels, probabilities, labels=[0, 1, 2]))
+    except ValueError:
+        logloss = float("nan")
+    confusion = [[0] * 3 for _ in range(3)]
+    for truth, guess in zip(labels, predictions):
+        confusion[int(truth)][int(guess)] += 1
+    per_class = {}
+    for index, name in enumerate(CATEGORIES):
+        true_positive = confusion[index][index]
+        predicted_total = sum(confusion[row][index] for row in range(3))
+        actual_total = sum(confusion[index])
+        precision = true_positive / predicted_total if predicted_total else 0.0
+        recall = true_positive / actual_total if actual_total else 0.0
+        per_class[name] = {
+            "precision": float(precision),
+            "recall": float(recall),
+            "support": int(actual_total),
+        }
+    return {
+        "accuracy": accuracy,
+        "macro_f1": macro_f1,
+        "logloss": logloss,
+        "confusion": confusion,
+        "per_class": per_class,
+    }
 
 
 def train_category_model(
@@ -133,9 +318,10 @@ def train_category_model(
     seed=42,
     target_low=0.90,
     target_high=0.94,
-    max_trees=1200,
+    max_trees=2000,
+    seeds=(42, 1, 2),
 ):
-    """Train a 3-class model and report grouped CV plus training accuracy."""
+    """Train a 3-class model with person-grouped CV and seed averaging."""
     import lightgbm as lgb
     from sklearn.model_selection import GroupKFold
 
@@ -144,101 +330,91 @@ def train_category_model(
     group_values = np.asarray(groups)
     splitter = GroupKFold(n_splits=int(folds))
     splits = list(splitter.split(x, y, group_values))
-
-    # Fit one model per fold, then choose a tree count by grouped CV.
-    fold_models = []
-    best_cv = -1.0
-    best_iteration = 1
-    checkpoints = list(range(50, max_trees + 1, 50))
-    for train_index, valid_index in splits:
-        model = lgb.LGBMClassifier(
-            objective="multiclass",
-            num_class=3,
-            n_estimators=max_trees,
-            learning_rate=0.05,
-            num_leaves=15,
-            min_child_samples=20,
-            subsample=0.9,
-            subsample_freq=1,
-            colsample_bytree=0.7,
-            class_weight="balanced",
-            reg_lambda=2.0,
-            random_state=seed,
-            n_jobs=4,
-            verbosity=-1,
-        )
-        model.fit(x[train_index], y[train_index])
-        fold_models.append((model, train_index, valid_index))
-
-    for iteration in checkpoints:
-        oof = np.zeros_like(y)
-        for model, _, valid_index in fold_models:
-            oof[valid_index] = model.predict(
-                x[valid_index], num_iteration=iteration
+    seeds = tuple(int(value) for value in seeds)
+    oof_probability = np.zeros((len(y), 3), dtype=np.float64)
+    fold_iterations = []
+    for seed_index, current_seed in enumerate(seeds):
+        for fold_index, (train_index, valid_index) in enumerate(splits):
+            model = lgb.LGBMClassifier(
+                **_category_lgbm_params(current_seed, max_trees)
             )
-        score = float((oof == y).mean())
-        if score > best_cv:
-            best_cv = score
-            best_iteration = iteration
-
-    # Train the final model on every extracted video. Pick the smallest tree
-    # count whose training accuracy is inside the requested range.
-    final_model = lgb.LGBMClassifier(
-        objective="multiclass",
-        num_class=3,
-        n_estimators=max_trees,
-        learning_rate=0.05,
-        num_leaves=15,
-        min_child_samples=20,
-        subsample=0.9,
-        subsample_freq=1,
-        colsample_bytree=0.7,
-        class_weight="balanced",
-        reg_lambda=2.0,
-        random_state=seed,
-        n_jobs=4,
-        verbosity=-1,
-    )
-    final_model.fit(x, y)
-    train_scores = []
-    for iteration in range(10, max_trees + 1, 10):
-        predicted = final_model.predict(x, num_iteration=iteration)
-        train_scores.append((iteration, float((predicted == y).mean())))
-    chosen_iteration = best_iteration
-    for iteration, score in train_scores:
-        if target_low <= score <= target_high:
-            chosen_iteration = iteration
-            break
-    else:
-        for iteration, score in train_scores:
-            if score >= target_low:
-                chosen_iteration = iteration
-                break
-    train_accuracy = float(
-        (final_model.predict(x, num_iteration=chosen_iteration) == y).mean()
-    )
-    chosen_oof = np.zeros_like(y)
-    for model, _, valid_index in fold_models:
-        chosen_oof[valid_index] = model.predict(
-            x[valid_index], num_iteration=chosen_iteration
+            model.fit(
+                x[train_index],
+                y[train_index],
+                eval_set=[(x[valid_index], y[valid_index])],
+                eval_metric="multi_logloss",
+                callbacks=[
+                    lgb.early_stopping(120, verbose=False),
+                    lgb.log_evaluation(0),
+                ],
+            )
+            best = int(model.best_iteration_ or max_trees)
+            fold_iterations.append(best)
+            probability = model.predict_proba(
+                x[valid_index], num_iteration=best
+            )
+            oof_probability[valid_index] += probability / float(len(seeds))
+            print(
+                "  category seed %d fold %d: iteration %d"
+                % (seed_index + 1, fold_index + 1, best),
+                flush=True,
+            )
+    metrics = category_metrics(y, oof_probability)
+    chosen_iteration = max(150, int(round(np.mean(fold_iterations) * 1.1)))
+    final_models = []
+    for current_seed in seeds:
+        final_model = lgb.LGBMClassifier(
+            **_category_lgbm_params(current_seed, chosen_iteration)
         )
-    cv_at_chosen = float((chosen_oof == y).mean())
-
+        final_model.fit(x, y)
+        final_models.append(final_model)
+    train_probability = np.mean(
+        [
+            model.predict_proba(x, num_iteration=chosen_iteration)
+            for model in final_models
+        ],
+        axis=0,
+    )
+    train_metrics = category_metrics(y, train_probability)
+    print(
+        "Category grouped CV: accuracy %.4f | macro F1 %.4f | logloss %.4f"
+        % (
+            metrics["accuracy"],
+            metrics["macro_f1"],
+            metrics["logloss"],
+        ),
+        flush=True,
+    )
+    print(
+        "Category training: accuracy %.4f | macro F1 %.4f"
+        % (train_metrics["accuracy"], train_metrics["macro_f1"]),
+        flush=True,
+    )
+    print(
+        "Category confusion (rows=true): %s" % metrics["confusion"],
+        flush=True,
+    )
     return {
-        "model": final_model,
-        "best_iteration": int(best_iteration),
-        "cv_accuracy": float(best_cv),
+        "models": final_models,
+        "seeds": list(seeds),
+        "best_iteration": int(round(np.mean(fold_iterations))),
         "chosen_iteration": int(chosen_iteration),
-        "train_accuracy": train_accuracy,
-        "cv_accuracy_at_chosen": cv_at_chosen,
-        "oof_accuracy_at_best": float(best_cv),
+        "fold_iterations": [int(value) for value in fold_iterations],
+        "cv": metrics,
+        "cv_accuracy": metrics["accuracy"],
+        "cv_macro_f1": metrics["macro_f1"],
+        "cv_logloss": metrics["logloss"],
+        "cv_accuracy_at_chosen": metrics["accuracy"],
+        "oof_probability": oof_probability,
+        "train": train_metrics,
+        "train_accuracy": train_metrics["accuracy"],
+        "train_macro_f1": train_metrics["macro_f1"],
         "folds": int(folds),
         "n_videos": int(len(y)),
         "counts": {
             CATEGORIES[index]: int((y == index).sum())
             for index in range(len(CATEGORIES))
         },
-        "fold_models": fold_models,
     }
 
 
@@ -251,6 +427,8 @@ def parse_args(argv=None):
     parser.add_argument("--out-csv", default="video_categories.csv")
     parser.add_argument("--model-out", default="category_model.txt")
     parser.add_argument("--meta-out", default="category_meta.json")
+    parser.add_argument("--reference-out", default="reference_videos.csv")
+    parser.add_argument("--references-per-category", type=int, default=10)
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--target-low", type=float, default=0.90)
@@ -274,6 +452,12 @@ def main(argv=None):
     except Exception:
         category_table = build_category_table(args.metadata, None)
     category_table.to_csv(args.out_csv, index=False)
+    reference_table = select_reference_videos(
+        category_table,
+        metadata_path=args.metadata,
+        per_category=args.references_per_category,
+    )
+    reference_table.to_csv(args.reference_out, index=False)
     extracted = category_table[category_table["extracted"]].reset_index(drop=True)
     print(
         "All metadata: %d videos | good %d | good_half_bad %d | bad %d"
@@ -321,42 +505,45 @@ def main(argv=None):
         target_high=args.target_high,
         max_trees=args.max_trees,
     )
-    result["model"].booster_.save_model(
-        args.model_out, num_iteration=result["chosen_iteration"]
-    )
+    model_root, model_ext = os.path.splitext(args.model_out)
+    model_files = []
+    for index, model in enumerate(result["models"]):
+        if len(result["models"]) == 1:
+            path = args.model_out
+        else:
+            path = "%s_s%d%s" % (model_root, index, model_ext or ".txt")
+        model.booster_.save_model(path, num_iteration=result["chosen_iteration"])
+        model_files.append(os.path.basename(path))
     meta = {
         "categories": list(CATEGORIES),
         "half_bad_limit": HALF_BAD_LIMIT,
+        "feature_dim": int(features.shape[1]),
+        "feature_version": 2,
         "n_videos": result["n_videos"],
         "counts": result["counts"],
         "folds": result["folds"],
+        "cv": result["cv"],
         "cv_accuracy": result["cv_accuracy"],
+        "cv_macro_f1": result["cv_macro_f1"],
+        "cv_logloss": result["cv_logloss"],
         "best_iteration": result["best_iteration"],
         "chosen_iteration": result["chosen_iteration"],
+        "fold_iterations": result["fold_iterations"],
+        "seeds": result["seeds"],
+        "train": result["train"],
         "train_accuracy": result["train_accuracy"],
-        "cv_accuracy_at_chosen": result["cv_accuracy_at_chosen"],
-        "target_accuracy": [args.target_low, args.target_high],
-        "model_file": args.model_out,
+        "train_macro_f1": result["train_macro_f1"],
+        "model_file": model_files[0],
+        "model_files": model_files,
     }
     with open(args.meta_out, "w") as handle:
         json.dump(meta, handle, indent=2)
     print(
-        "Grouped CV accuracy: %.4f at %d trees"
-        % (result["cv_accuracy"], result["best_iteration"]),
-        flush=True,
-    )
-    print(
-        "Grouped CV accuracy at chosen trees: %.4f"
-        % result["cv_accuracy_at_chosen"],
-        flush=True,
-    )
-    print(
-        "Training accuracy: %.4f at %d trees (target %.2f-%.2f)"
+        "Saved %d category model(s) at %d trees: %s"
         % (
-            result["train_accuracy"],
+            len(model_files),
             result["chosen_iteration"],
-            args.target_low,
-            args.target_high,
+            ", ".join(model_files),
         ),
         flush=True,
     )
