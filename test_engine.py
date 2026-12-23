@@ -176,3 +176,21 @@ def test_ensemble10_stack_and_meta():
     assert float(blended.min()) >= 0.0 and float(blended.max()) <= 1.0
     net = ResTabNetClassifier(epochs=1, threads=1).fit(features, labels)
     assert net.predict_proba(features).shape == (240, 2)
+
+
+def test_video_category_rules():
+    from categorize_videos import category_for_record
+
+    good = {"duration": 100.0, "segments": []}
+    half = {"duration": 100.0, "segments": [[10.0, 30.0]]}
+    boundary = {"duration": 100.0, "segments": [[0.0, 50.0]]}
+    bad = {"duration": 100.0, "segments": [[10.0, 80.0]]}
+    over = {"duration": 100.0, "segments": [[0.0, 80.0], [90.0, 120.0]]}
+    assert category_for_record(good)[0] == "good"
+    assert category_for_record(half)[0] == "good_half_bad"
+    assert category_for_record(boundary)[0] == "good_half_bad"
+    assert category_for_record(bad)[0] == "bad"
+    category, slack_seconds, fraction = category_for_record(over)
+    assert category == "bad"
+    assert slack_seconds == 100.0
+    assert fraction == 1.0

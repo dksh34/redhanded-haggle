@@ -108,6 +108,18 @@ python train_handy.py
 It reads `features_cache.pkl`, `oof_cache.pkl`, `embed_cache.pkl`, and
 `redhanded_weights.npz`/`redhanded_meta.json`.
 
+To categorize the training videos and train the video-level category model:
+
+```bash
+python categorize_videos.py --metadata train.json --cache features_cache.pkl
+```
+
+It writes `video_categories.csv`, `category_model.txt`, and
+`category_meta.json`. Categories: `good` (no slacking segment),
+`good_half_bad` (some slacking, at most 50% of the duration), and `bad`
+(slacking over 50% of the duration). The category model is separate from the
+temporal segmentation predictor.
+
 ## Test inference
 
 ```bash
@@ -169,7 +181,8 @@ held-out half of its training split, and evaluates the deployed simple
 threshold decoder on a separate person-grouped report split.
 
 See `EXPERIMENTS.md` for the local validation log of CLIP, feature, hard-negative,
-PCA, temporal-context and decoder experiments, and for the retraining check.
+PCA, temporal-context, decoder, and video-category experiments, and for the
+retraining check.
 
 ## Data rules
 
