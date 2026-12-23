@@ -85,4 +85,27 @@ A 3-class LightGBM model over per-video summary and quantile features
   0.6833.
 - The 90-94% target was met on training accuracy only. Grouped CV stayed near
   74%, because good and good_half_bad videos overlap strongly in the summary
-  features. The category model does not change the temporal F1 predictor.
+  features.
+
+### Category model merged into the temporal predictor
+
+The newly trained category model is now used as a soft negative gate in
+`predict.py`. For each video, the temporal probability curve is multiplied by
+`(1 - p_good)^2` before decoding. The saved temporal model weights and the
+decoder threshold (0.10) are unchanged.
+
+Evaluation on the 2,915 cached videos with person-grouped 5-fold OOF temporal
+curves and person-grouped 5-fold OOF category probabilities (category OOF
+accuracy 0.6995). The 20% person report split is the same split used by the
+decoder tuning code:
+
+| Strategy | Tune F1 | Report F1 | All-videos F1 |
+|---|---:|---:|---:|
+| Saved temporal model only | 0.4213 | 0.3164 | 0.4078 |
+| Hard gate when p_good >= 0.3 | 0.4474 | 0.3733 | - |
+| Curve * (1 - p_good) | 0.4577 | 0.3798 | - |
+| Curve * (1 - p_good)^2 (kept) | 0.4653 | 0.3997 | 0.4573 |
+
+The soft gate improves both the tune and report person splits. `predict.py`
+skips the merge when `category_model.txt`, `category_meta.json`, or frame
+features are missing. It never imports torch and uses no network.
