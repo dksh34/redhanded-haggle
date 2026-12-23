@@ -128,9 +128,11 @@ the current directory, then:
    - when `train/embeddings.npz` and `train/train.json` are present (the Haggle
      layout), a lightweight LightGBM model is trained offline at startup on
      the provided training CLIP vectors. It uses only NumPy, scikit-learn PCA,
-     and LightGBM (never torch). Test CLIP vectors with the same width are
-     blended into the frames probability curve; if training vectors are absent
-     or widths differ, the CLIP branch is skipped automatically,
+     and LightGBM (never torch). The 12-component PCA and three-seed LightGBM
+     bundle are refitted on every training video after the held-person F1
+     estimate. Test CLIP vectors with the same width are blended into the
+     frames probability curve; if training vectors are absent or widths differ,
+     the CLIP branch is skipped automatically,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
    calibration + simple threshold decoding (3 s smoothing, threshold 0.10,
    minimum run 2 s),
@@ -163,8 +165,11 @@ python predict.py --video path/to/clip.mp4 --duration 45
 The video sets and negative priors changed between runs, so rows are not
 directly comparable. The HandyMechanics row uses 5-fold person-grouped OOF
 predictions from the cached base ensemble, trains each fold meta model on a
-held-out half of its training split, and tunes the Semi-Markov decoder on the
-combined OOF predictions.
+held-out half of its training split, and evaluates the deployed simple
+threshold decoder on a separate person-grouped report split.
+
+See `EXPERIMENTS.md` for the local validation log of CLIP, feature, hard-negative,
+PCA, temporal-context and decoder experiments, and for the retraining check.
 
 ## Data rules
 

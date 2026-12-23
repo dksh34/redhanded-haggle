@@ -435,6 +435,61 @@ def _clip_decode_f1(truth_by_id, curves, durations):
     return (2.0 * found / total) if total > 0 else 0.0
 
 
+def _fit_clip_bundle(items, components=12, seeds=(42, 1, 2)):
+    """Fit a PCA basis and seed-averaged LightGBM bundle on items."""
+    from sklearn.decomposition import PCA
+    import lightgbm as lgb
+
+    width = int(items[0]["embeddings"].shape[1])
+    sample_parts = []
+    for index, item in enumerate(items):
+        if index % 2 != 0:
+            continue
+        emb = item["embeddings"][:20]
+        emb = emb / (np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6)
+        sample_parts.append(emb)
+        if sum(part.shape[0] for part in sample_parts) >= 24000:
+            break
+    sample = np.concatenate(sample_parts, axis=0) if sample_parts else None
+    if sample is None or sample.shape[0] < 8:
+        return None
+    chosen = min(int(components), width, sample.shape[0])
+    pca = PCA(
+        n_components=chosen, random_state=42, svd_solver="randomized"
+    ).fit(sample)
+    basis = pca.components_.T.astype(np.float32)
+    feature_parts = []
+    label_parts = []
+    for item in items:
+        feature_parts.append(
+            _clip_embedding_features(item["embeddings"], basis, chosen)
+        )
+        label_parts.append(item["labels"])
+    features = np.concatenate(feature_parts, axis=0).astype(np.float32)
+    labels = np.concatenate(label_parts, axis=0).astype(np.int32)
+    if np.unique(labels).size < 2:
+        return None
+    models = []
+    for seed in seeds:
+        model = lgb.LGBMClassifier(
+            objective="binary",
+            n_estimators=180,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=20,
+            colsample_bytree=0.7,
+            subsample=0.9,
+            subsample_freq=1,
+            reg_lambda=10.0,
+            random_state=seed,
+            n_jobs=max(1, min(8, os.cpu_count() or 4)),
+            verbosity=-1,
+        )
+        model.fit(features, labels)
+        models.append(model)
+    return {"models": models, "pca": basis, "components": chosen}
+
+
 def _train_clip_model(train_dir):
     """Train a lightweight LightGBM model on provided train CLIP embeddings."""
     global _CLIP_MODEL, _CLIP_CHECKED
@@ -523,56 +578,15 @@ def _train_clip_model(train_dir):
         if not train_items or not valid_items:
             train_items = items
             valid_items = []
-    # Fit a compact PCA projection from normalized training embeddings.
-    sample_parts = []
-    for index, item in enumerate(train_items):
-        if index % 2 != 0:
-            continue
-        emb = item["embeddings"][:20]
-        emb = emb / (np.linalg.norm(emb, axis=1, keepdims=True) + 1e-6)
-        sample_parts.append(emb)
-        if sum(part.shape[0] for part in sample_parts) >= 24000:
-            break
-    sample = np.concatenate(sample_parts, axis=0) if sample_parts else None
-    if sample is None or sample.shape[0] < 8:
-        return None
     components = min(12, width)
     try:
-        pca = PCA(
-            n_components=components, random_state=42, svd_solver="randomized"
-        ).fit(sample)
-        basis = pca.components_.T.astype(np.float32)
+        holdout_bundle = _fit_clip_bundle(
+            train_items, components=components, seeds=(42, 1, 2)
+        )
     except Exception:
         return None
-    feature_parts = []
-    label_parts = []
-    for item in train_items:
-        feature_parts.append(
-            _clip_embedding_features(item["embeddings"], basis, components)
-        )
-        label_parts.append(item["labels"])
-    features = np.concatenate(feature_parts, axis=0).astype(np.float32)
-    labels = np.concatenate(label_parts, axis=0).astype(np.int32)
-    if np.unique(labels).size < 2:
+    if holdout_bundle is None:
         return None
-    models = []
-    for seed in (42, 1, 2):
-        model = lgb.LGBMClassifier(
-            objective="binary",
-            n_estimators=180,
-            learning_rate=0.05,
-            num_leaves=31,
-            min_child_samples=20,
-            colsample_bytree=0.7,
-            subsample=0.9,
-            subsample_freq=1,
-            reg_lambda=10.0,
-            random_state=seed,
-            n_jobs=max(1, min(8, os.cpu_count() or 4)),
-            verbosity=-1,
-        )
-        model.fit(features, labels)
-        models.append(model)
     alpha = _CLIP_ALPHA_DEFAULT
     if valid_items:
         valid_curves = {}
@@ -580,12 +594,14 @@ def _train_clip_model(train_dir):
         durations = {}
         for item in valid_items:
             item_features = _clip_embedding_features(
-                item["embeddings"], basis, components
+                item["embeddings"],
+                holdout_bundle["pca"],
+                holdout_bundle["components"],
             )
             curve = np.mean(
                 [
                     model.predict_proba(item_features)[:, 1]
-                    for model in models
+                    for model in holdout_bundle["models"]
                 ],
                 axis=0,
             ).astype(np.float32)
@@ -604,11 +620,23 @@ def _train_clip_model(train_dir):
             "CLIP model trained on %d videos" % len(train_items),
             file=sys.stderr,
         )
+    # Refit on every available training video after the held-person estimate.
+    try:
+        bundle = _fit_clip_bundle(items, components=components, seeds=(42, 1, 2))
+    except Exception:
+        bundle = None
+    if bundle is None:
+        bundle = holdout_bundle
+    else:
+        print(
+            "CLIP final model refitted on all %d videos" % len(items),
+            file=sys.stderr,
+        )
     print("CLIP blend weight %.3f" % alpha, file=sys.stderr)
     _CLIP_MODEL = {
-        "models": models,
-        "pca": basis,
-        "components": components,
+        "models": bundle["models"],
+        "pca": bundle["pca"],
+        "components": bundle["components"],
         "dim": width,
         "alpha": float(max(0.05, min(0.18, alpha))),
     }
@@ -1082,6 +1110,7 @@ def predict_record(record, test_dir=None):
         "engines": engines,
         "vision": vision,
         "duration": effective_duration,
+        "has_embed": bool(has_embed),
     }
     segments, probability = handy.predict(
         record_data, gate_probability=gate_probability
@@ -1119,12 +1148,29 @@ def predict_record(record, test_dir=None):
                     blended = (
                         (1.0 - alpha) * probability + alpha * clip_prob
                     ).astype(np.float32)
-                    use_min_len = int(handy.handy.get("simple_min_len", 2))
-                    use_window = int(handy.handy.get("simple_smooth_window", 3))
+                    prefix = "" if has_embed else "_no_vision"
+                    use_threshold = float(
+                        handy.handy.get(
+                            "simple_threshold" + prefix,
+                            handy.handy.get("simple_threshold", 0.10),
+                        )
+                    )
+                    use_min_len = int(
+                        handy.handy.get(
+                            "simple_min_len" + prefix,
+                            handy.handy.get("simple_min_len", 2),
+                        )
+                    )
+                    use_window = int(
+                        handy.handy.get(
+                            "simple_smooth_window" + prefix,
+                            handy.handy.get("simple_smooth_window", 3),
+                        )
+                    )
                     segments = decode_threshold(
                         blended,
                         effective_duration,
-                        threshold=float(handy.handy.get("simple_threshold", 0.10)),
+                        threshold=use_threshold,
                         min_len=use_min_len,
                         smooth_window=use_window,
                     )

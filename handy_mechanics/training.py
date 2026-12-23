@@ -22,7 +22,9 @@ from extract_features import FEATURE_COLS
 from handy_mechanics.decoding import (
     ProbabilityCalibrator,
     decode_semi_markov,
+    decode_threshold,
     savgol_smooth,
+    simple_score_grid,
 )
 from handy_mechanics.deconstructor import (
     CanonicalWorkspaceRemaker,
@@ -63,6 +65,13 @@ HIGH_GRID = [0.30, 0.40, 0.50, 0.60, 0.70, 0.80]
 LOW_GRID = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60]
 SWITCH_GRID = [0.0, 0.25, 0.50]
 MINLEN_GRID = [1, 2, 3]
+SIMPLE_GATE_GRID = [0.05, 0.10, 0.15, 0.20, 0.30, 0.45]
+SIMPLE_THRESHOLD_GRID = [
+    0.06, 0.07, 0.08, 0.085, 0.09, 0.095, 0.10, 0.105,
+    0.11, 0.12, 0.13, 0.15, 0.18, 0.20, 0.25,
+]
+SIMPLE_MINLEN_GRID = [1, 2, 3, 4]
+SIMPLE_SMOOTH_GRID = [1, 3, 5, 7]
 
 
 def _load_caches(base_dir):
@@ -342,11 +351,10 @@ def aggregate_f1(records, video_ids, probabilities, decoder_params, gate_thresho
     return 2.0 * found / total
 
 
-def tune_decoder(records, video_ids, probabilities, labels_by_video,
-                 gate_by_video, durations):
+def _flat_decoder_arrays(records, video_ids, probabilities, gate_by_video,
+                         durations):
     offsets = [0]
     probability_parts = []
-    label_parts = []
     durations_list = []
     truth_starts = []
     truth_ends = []
@@ -356,16 +364,17 @@ def tune_decoder(records, video_ids, probabilities, labels_by_video,
         probability = np.asarray(probabilities[video_id], dtype=np.float64)
         probability_parts.append(probability)
         offsets.append(offsets[-1] + probability.shape[0])
-        label_parts.append(np.asarray(labels_by_video[video_id], dtype=np.float64))
         durations_list.append(float(durations[video_id]))
         gate_values.append(float(gate_by_video[video_id]))
         for start, end in records[video_id]["truth"]:
             truth_starts.append(float(start))
             truth_ends.append(float(end))
         truth_offsets.append(len(truth_starts))
-    flat_probabilities = np.concatenate(probability_parts, axis=0)
-    flat_labels = np.concatenate(label_parts, axis=0)
-    scores = score_grid(
+    if probability_parts:
+        flat_probabilities = np.concatenate(probability_parts, axis=0)
+    else:
+        flat_probabilities = np.zeros(0, dtype=np.float64)
+    return (
         flat_probabilities,
         np.asarray(offsets, dtype=np.int64),
         np.asarray(durations_list, dtype=np.float64),
@@ -373,77 +382,140 @@ def tune_decoder(records, video_ids, probabilities, labels_by_video,
         np.asarray(truth_ends, dtype=np.float64),
         np.asarray(truth_offsets, dtype=np.int64),
         np.asarray(gate_values, dtype=np.float64),
-        np.asarray(GATE_GRID, dtype=np.float64),
-        np.asarray(HIGH_GRID, dtype=np.float64),
-        np.asarray(LOW_GRID, dtype=np.float64),
-        np.asarray(SWITCH_GRID, dtype=np.float64),
-        np.asarray(MINLEN_GRID, dtype=np.float64),
+    )
+
+
+def _split_tune_report(records, video_ids, seed=42):
+    """Person-grouped tune/report split for honest decoder selection."""
+    persons = sorted(set(str(records[v].get("person", "")) for v in video_ids))
+    if len(persons) < 5:
+        return list(video_ids), list(video_ids)
+    rng = np.random.RandomState(seed)
+    order = rng.permutation(len(persons))
+    cut = max(1, int(round(0.20 * len(persons))))
+    report_people = set(persons[int(index)] for index in order[:cut])
+    report_ids = [
+        v for v in video_ids if str(records[v].get("person", "")) in report_people
+    ]
+    tune_ids = [v for v in video_ids if v not in set(report_ids)]
+    if not tune_ids or not report_ids:
+        return list(video_ids), list(video_ids)
+    return tune_ids, report_ids
+
+
+def tune_decoder(records, video_ids, probabilities, labels_by_video,
+                 gate_by_video, durations):
+    """Tune the simple decoder that actually runs at inference.
+
+    Parameters are selected on a tuning partition of people and reported on a
+    separate untouched partition of people.
+    """
+    tune_ids, report_ids = _split_tune_report(records, video_ids, seed=42)
+    tune_flat = _flat_decoder_arrays(
+        records, tune_ids, probabilities, gate_by_video, durations
+    )
+    report_flat = _flat_decoder_arrays(
+        records, report_ids, probabilities, gate_by_video, durations
+    )
+    gate_grid = np.asarray(SIMPLE_GATE_GRID, dtype=np.float64)
+    threshold_grid = np.asarray(SIMPLE_THRESHOLD_GRID, dtype=np.float64)
+    minlen_grid = np.asarray(SIMPLE_MINLEN_GRID, dtype=np.float64)
+    smooth_grid = np.asarray(SIMPLE_SMOOTH_GRID, dtype=np.float64)
+    scores = simple_score_grid(
+        tune_flat[0], tune_flat[1], tune_flat[2], tune_flat[3],
+        tune_flat[4], tune_flat[5], tune_flat[6],
+        gate_grid, threshold_grid, minlen_grid, smooth_grid,
     )
     best_index = np.unravel_index(scores.argmax(), scores.shape)
-    best = {
-        "score": float(scores[best_index]),
-        "gate_threshold": float(GATE_GRID[best_index[0]]),
-        "high_thresh": float(HIGH_GRID[best_index[1]]),
-        "low_thresh": float(LOW_GRID[best_index[2]]),
-        "switch_cost": float(SWITCH_GRID[best_index[3]]),
-        "min_len": int(MINLEN_GRID[best_index[4]]),
-    }
+    best_tune = float(scores[best_index])
+    best_gate = float(SIMPLE_GATE_GRID[best_index[0]])
+    best_threshold = float(SIMPLE_THRESHOLD_GRID[best_index[1]])
+    best_min_len = int(SIMPLE_MINLEN_GRID[best_index[2]])
+    best_smooth = int(SIMPLE_SMOOTH_GRID[best_index[3]])
+    report_scores = simple_score_grid(
+        report_flat[0], report_flat[1], report_flat[2], report_flat[3],
+        report_flat[4], report_flat[5], report_flat[6],
+        np.asarray([best_gate], dtype=np.float64),
+        np.asarray([best_threshold], dtype=np.float64),
+        np.asarray([best_min_len], dtype=np.float64),
+        np.asarray([best_smooth], dtype=np.float64),
+    )
+    best_report = float(report_scores[0, 0, 0, 0])
+    # Guard against OOF/threshold overfitting: keep the validated defaults when
+    # the tuned grid does not beat them on the untouched report partition.
+    default_gate = 0.10
+    default_threshold = 0.10
+    default_min_len = 2
+    default_smooth = 3
+    default_tune = float(
+        simple_score_grid(
+            tune_flat[0], tune_flat[1], tune_flat[2], tune_flat[3],
+            tune_flat[4], tune_flat[5], tune_flat[6],
+            np.asarray([default_gate], dtype=np.float64),
+            np.asarray([default_threshold], dtype=np.float64),
+            np.asarray([default_min_len], dtype=np.float64),
+            np.asarray([default_smooth], dtype=np.float64),
+        )[0, 0, 0, 0]
+    )
+    default_report = float(
+        simple_score_grid(
+            report_flat[0], report_flat[1], report_flat[2], report_flat[3],
+            report_flat[4], report_flat[5], report_flat[6],
+            np.asarray([default_gate], dtype=np.float64),
+            np.asarray([default_threshold], dtype=np.float64),
+            np.asarray([default_min_len], dtype=np.float64),
+            np.asarray([default_smooth], dtype=np.float64),
+        )[0, 0, 0, 0]
+    )
+    if best_report < default_report:
+        print(
+            "  simple decoder kept defaults: default report %.4f > tuned report %.4f"
+            % (default_report, best_report),
+            flush=True,
+        )
+        best_gate = default_gate
+        best_threshold = default_threshold
+        best_min_len = default_min_len
+        best_smooth = default_smooth
+        best_tune = default_tune
+        best_report = default_report
     print(
-        "  tuned grid F1 %.4f | gate %.2f high %.2f low %.2f switch %.2f min_len %d"
+        "  simple decoder tune F1 %.4f | report F1 %.4f | gate %.2f threshold %.3f min_len %d smooth %d"
         % (
-            best["score"],
-            best["gate_threshold"],
-            best["high_thresh"],
-            best["low_thresh"],
-            best["switch_cost"],
-            best["min_len"],
+            best_tune,
+            best_report,
+            best_gate,
+            best_threshold,
+            best_min_len,
+            best_smooth,
         ),
         flush=True,
     )
-    # Small semi-Markov refinement around the grid optimum.
+    best = {
+        "score": best_tune,
+        "tune_score": best_tune,
+        "report_score": best_report,
+        "gate_threshold": best_gate,
+        "simple_threshold": best_threshold,
+        "simple_min_len": best_min_len,
+        "simple_smooth_window": best_smooth,
+        "high_thresh": best_threshold,
+        "low_thresh": max(0.01, best_threshold - 0.05),
+        "switch_cost": 0.0,
+        "min_len": best_min_len,
+        "tune_videos": int(len(tune_ids)),
+        "report_videos": int(len(report_ids)),
+        "decoder": "simple_threshold",
+    }
     best_params = (
         best["high_thresh"],
         best["low_thresh"],
-        best["switch_cost"],
-        best["switch_cost"],
         0.0,
-        best["min_len"],
+        0.0,
+        0.0,
+        float(best_min_len),
     )
-    best_score = -1.0
-    min_len_candidates = sorted(
-        set(
-            [
-                max(1, best["min_len"] - 1),
-                best["min_len"],
-                min(4, best["min_len"] + 1),
-            ]
-        )
-    )
-    for duration_prior in (0.0, 0.25, 0.5):
-        for min_len in min_len_candidates:
-            params = (
-                best["high_thresh"],
-                best["low_thresh"],
-                best["switch_cost"],
-                best["switch_cost"],
-                duration_prior,
-                min_len,
-            )
-            score = aggregate_f1(
-                records,
-                video_ids,
-                probabilities,
-                params,
-                best["gate_threshold"],
-            )
-            if score > best_score:
-                best_score = score
-                best_params = params
-    print(
-        "  semi-Markov F1 %.4f | params %s" % (best_score, str(best_params)),
-        flush=True,
-    )
-    best["semi_markov_score"] = float(best_score)
+    best["semi_markov_score"] = float(best_tune)
     best["semi_markov_params"] = [float(value) for value in best_params]
     return best
 
@@ -471,6 +543,7 @@ def train_handy(base_dir=".", seed=42):
     del arrays["handy_fold0__dummy"]
     fold_meta = []
     oof_probability = {}
+    oof_probability_no_vision = {}
     fold_scores = []
     started = time.time()
     for fold, (train_index, valid_index) in enumerate(
@@ -571,6 +644,20 @@ def train_handy(base_dir=".", seed=42):
             oof_probability[video_id] = np.asarray(
                 components.booster.predict(features), dtype=np.float32
             ).reshape(-1)
+            # Hidden test files usually carry 512-d CLIP vectors, which the
+            # base vision engine cannot use, so deployed inference runs with
+            # zero vision features.  Mirror that path when tuning decoding.
+            no_vision_record = dict(records[video_id])
+            no_vision_record["vision"] = np.zeros_like(
+                records[video_id]["vision"]
+            )
+            no_vision_features = components.extract_features(
+                no_vision_record
+            )
+            oof_probability_no_vision[video_id] = np.asarray(
+                components.booster.predict(no_vision_features),
+                dtype=np.float32,
+            ).reshape(-1)
         def _artifact_state(obj):
             if hasattr(obj, "state_dict"):
                 return refiner_state_dict(obj)
@@ -619,7 +706,7 @@ def train_handy(base_dir=".", seed=42):
         labels_by_video[video_id] = records[video_id]["labels"]
         gate_by_video[video_id] = records[video_id]["gate"]
         durations[video_id] = records[video_id]["duration"]
-        probability_parts.append(oof_probability[video_id])
+        probability_parts.append(oof_probability_no_vision[video_id])
         label_parts.append((records[video_id]["labels"] > 0.5).astype(np.int32))
     calibrator = ProbabilityCalibrator(seed=seed).fit(
         np.concatenate(probability_parts, axis=0),
@@ -627,7 +714,9 @@ def train_handy(base_dir=".", seed=42):
     )
     calibrated = {}
     for video_id in video_ids:
-        calibrated[video_id] = calibrator.transform(oof_probability[video_id])
+        calibrated[video_id] = calibrator.transform(
+            oof_probability_no_vision[video_id]
+        )
     calibration_state = calibrator.state_dict()
     calibrator_meta = {
         "method": calibration_state["method"],
@@ -686,9 +775,14 @@ def train_handy(base_dir=".", seed=42):
         "fold_count": len(fold_meta),
         "folds": fold_meta,
         "decoder_params": tuned["semi_markov_params"],
-        "simple_threshold": 0.10,
-        "simple_min_len": 2,
-        "simple_smooth_window": 3,
+        "simple_threshold": float(tuned["simple_threshold"]),
+        "simple_min_len": int(tuned["simple_min_len"]),
+        "simple_smooth_window": int(tuned["simple_smooth_window"]),
+        # No-embeddings deployments run the base vision branch with zeros;
+        # keep the decoder calibrated for that input distribution too.
+        "simple_threshold_no_vision": 0.10,
+        "simple_min_len_no_vision": 2,
+        "simple_smooth_window_no_vision": 3,
         "gate_threshold": tuned["gate_threshold"],
         "smooth": True,
         "snap": True,
@@ -705,8 +799,9 @@ def train_handy(base_dir=".", seed=42):
             "people": int(len(set(persons.tolist()))),
             "folds": fold_scores,
             "tuned": tuned,
-            "oof_competition_f1": float(tuned["semi_markov_score"]),
+            "oof_competition_f1": float(tuned["report_score"]),
             "grid_f1": float(tuned["score"]),
+            "decoder_evaluation": "deployed_simple_threshold",
             "train_seconds": float(time.time() - started),
         },
         "trained_at": datetime.datetime.now().isoformat(timespec="seconds"),

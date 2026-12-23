@@ -113,7 +113,16 @@ def load_data(cache_path, embed_path="embed_cache.pkl"):
         video_frame = video_frame.iloc[:steps]
         tabular = video_frame[TABULAR_COLS].to_numpy(dtype=np.float32)
         labels = video_frame["label"].to_numpy(dtype=np.float32)
-        duration = min(float(video_frame["duration"].iloc[0]), float(steps))
+        if "label_fraction" in video_frame.columns:
+            soft_labels = video_frame["label_fraction"].to_numpy(
+                dtype=np.float32
+            )
+        else:
+            soft_labels = labels.copy()
+        original_duration = float(video_frame["duration"].iloc[0])
+        if not np.isfinite(original_duration) or original_duration <= 0.0:
+            original_duration = float(steps)
+        duration = min(original_duration, float(steps))
         clipped = None if not has_embed else np.asarray(embedding)[:steps]
         drift = (
             np.zeros((steps, 4), dtype=np.float32)
@@ -122,18 +131,19 @@ def load_data(cache_path, embed_path="embed_cache.pkl"):
         )
         data[video_id] = {
             "person": str(video_frame["person"].iloc[0]),
-            "duration": max(duration, float(steps)),
+            "duration": float(duration),
             "tabular": tabular,
             "embeddings": clipped,
             "drift": drift,
             "has_embed": bool(has_embed),
             "emb_steps": int(min(emb_steps, steps)),
             "labels": labels,
-            "truth": truth_segments(labels, float(steps)),
+            "soft_labels": soft_labels,
+            "truth": truth_segments(labels, float(duration)),
             "summary": video_summary(
                 tabular[:, :SCALAR_DIM],
                 tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM],
-                duration,
+                float(duration),
             ),
             "has_positive": bool(labels.max() > 0),
         }
@@ -215,7 +225,7 @@ class SequenceDataset(Dataset):
             [tabular[:, SCALAR_DIM:SCALAR_DIM + TEMPORAL_DIM], video["drift"][start:stop]],
             axis=1,
         )
-        labels = video["labels"][start:stop]
+        labels = video.get("soft_labels", video["labels"])[start:stop]
         return (
             torch.from_numpy(embedded),
             torch.from_numpy(np.ascontiguousarray(scalars)),
@@ -257,8 +267,24 @@ def neural_or_zeros(video_ids, data, probabilities):
     return result
 
 
+def split_person_holdout(video_ids, data, fraction=0.15, seed=42):
+    """Split videos by person so calibration labels stay held out."""
+    people = sorted(set(str(data[v]["person"]) for v in video_ids))
+    if len(people) < 4:
+        return list(video_ids), []
+    rng = np.random.RandomState(seed)
+    order = rng.permutation(len(people))
+    count = max(1, int(round(len(people) * float(fraction))))
+    held_people = set(people[int(index)] for index in order[:count])
+    fit_ids = [v for v in video_ids if str(data[v]["person"]) not in held_people]
+    held_ids = [v for v in video_ids if str(data[v]["person"]) in held_people]
+    if not fit_ids or not held_ids:
+        return list(video_ids), []
+    return fit_ids, held_ids
+
+
 def fit_vision_calibrator(engine, video_ids, data, pca, norm, max_videos=300, seed=42):
-    """Fold-fitted Platt scaling on the vision logits."""
+    """Held-out Platt scaling on vision logits (pass held-out people)."""
     rng = np.random.RandomState(seed)
     usable = [v for v in video_ids if data[v]["has_embed"]]
     if len(usable) > max_videos:
@@ -603,6 +629,167 @@ def stack_rows(video_ids, data, vision):
     return rows, labels
 
 
+def fit_vision_models(train_ids, data, args, seed):
+    """Fit fold PCA/scaler and a vision engine with held-out calibration."""
+    pca = fit_pca(train_ids, data, components=VISION_DIM, seed=seed)
+    norm = fit_scalar_norm(train_ids, data, seed=seed)
+    vision_fit_ids, vision_cal_ids = split_person_holdout(
+        train_ids, data, fraction=0.15, seed=seed
+    )
+    engine = train_vision(
+        vision_fit_ids, data, pca, epochs=args.epochs, seed=seed, norm=norm
+    )
+    calibrator = fit_vision_calibrator(
+        engine, vision_cal_ids or vision_fit_ids, data, pca, norm, seed=seed
+    )
+    return pca, norm, engine, calibrator
+
+
+def fit_tabular_bank(train_ids, data, pca, norm, engine, calibrator, seed,
+                     threads):
+    """Train the nine tabular engines and the Stage 0 gate."""
+    neural_train = neural_or_zeros(
+        train_ids,
+        data,
+        predict_vision(
+            [engine], train_ids, data, pca, norm=norm,
+            calibrators=[calibrator],
+        ),
+    )
+    rows_train, labels_train = stack_rows(train_ids, data, neural_train)
+    bank = EngineBank(seed=seed, threads=threads)
+    bank.fit(rows_train, labels_train)
+    del rows_train
+    gate = build_gate(
+        [data[v]["summary"] for v in train_ids],
+        [1 if data[v]["has_positive"] else 0 for v in train_ids],
+    )
+    return bank, gate
+
+
+def predict_base_map(bank, engine, calibrator, pca, norm, gate, video_ids,
+                     data):
+    """Base-engine predictions and gate probabilities for video_ids."""
+    neural = neural_or_zeros(
+        video_ids,
+        data,
+        predict_vision(
+            [engine], video_ids, data, pca, norm=norm,
+            calibrators=[calibrator],
+        ),
+    )
+    predictions = {}
+    for video_id in video_ids:
+        rows = stack_matrix(data[video_id]["tabular"], neural[video_id])
+        predictions[video_id] = {
+            "engines": bank.predict(rows),
+            "vision": neural[video_id],
+            "gate": float(
+                gate.predict_proba([data[video_id]["summary"]])[0, 1]
+            ),
+        }
+    return predictions
+
+
+def flat_from_predictions(video_ids, data, predictions):
+    """Pack per-video base predictions into the flat meta format."""
+    offsets = [0]
+    probability_parts = []
+    vision_parts = []
+    label_parts = []
+    gate_values = []
+    durations = []
+    truth_starts = []
+    truth_ends = []
+    truth_offsets = [0]
+    has_positive = []
+    for video_id in video_ids:
+        item = predictions[video_id]
+        engines = np.asarray(item["engines"], dtype=np.float64)
+        probability_parts.append(engines)
+        vision_parts.append(np.asarray(item["vision"], dtype=np.float64))
+        offsets.append(offsets[-1] + engines.shape[0])
+        label_parts.append(
+            np.asarray(data[video_id]["labels"], dtype=np.float64)
+        )
+        gate_values.append(float(item.get("gate", 0.0)))
+        durations.append(float(data[video_id]["duration"]))
+        has_positive.append(bool(data[video_id]["has_positive"]))
+        for start, end in data[video_id]["truth"]:
+            truth_starts.append(float(start))
+            truth_ends.append(float(end))
+        truth_offsets.append(len(truth_starts))
+    return {
+        "probabilities": np.concatenate(probability_parts, axis=0),
+        "vision": np.concatenate(vision_parts, axis=0),
+        "labels": np.concatenate(label_parts, axis=0),
+        "offsets": np.asarray(offsets, dtype=np.int64),
+        "gate": np.asarray(gate_values, dtype=np.float64),
+        "durations": np.asarray(durations, dtype=np.float64),
+        "truth_starts": np.asarray(truth_starts, dtype=np.float64),
+        "truth_ends": np.asarray(truth_ends, dtype=np.float64),
+        "truth_offsets": np.asarray(truth_offsets, dtype=np.int64),
+        "has_positive": has_positive,
+    }
+
+
+def nested_fold_meta(train_ids, valid_ids, data, args, seed, outer_preds):
+    """Meta predictions on outer-valid videos from inner-only base OOF."""
+    train_people = sorted(set(str(data[v]["person"]) for v in train_ids))
+    if len(train_people) < 4:
+        return {}
+    n_splits = min(2, len(train_people))
+    splitter = GroupKFold(n_splits=n_splits)
+    groups = np.asarray([data[v]["person"] for v in train_ids])
+    inner_preds = {}
+    for inner_fold, (inner_train_index, inner_valid_index) in enumerate(
+        splitter.split(train_ids, np.zeros(len(train_ids)), groups), start=1
+    ):
+        inner_train = [train_ids[i] for i in inner_train_index]
+        inner_valid = [train_ids[i] for i in inner_valid_index]
+        ipca, inorm, iengine, icalibrator = fit_vision_models(
+            inner_train, data, args, seed + 100 + inner_fold
+        )
+        ibank, igate = fit_tabular_bank(
+            inner_train, data, ipca, inorm, iengine, icalibrator,
+            seed + 100 + inner_fold, args.threads,
+        )
+        inner_preds.update(
+            predict_base_map(
+                ibank, iengine, icalibrator, ipca, inorm, igate,
+                inner_valid, data,
+            )
+        )
+        del ibank
+    inner_flat = flat_from_predictions(train_ids, data, inner_preds)
+    inner_weights = engine_weights(
+        inner_flat["probabilities"], inner_flat["labels"] > 0.5
+    )
+    inner_features = meta_matrix(
+        inner_flat["probabilities"], inner_flat["vision"], inner_weights,
+        inner_flat["offsets"], ranks=True,
+    )
+    inner_binary = (inner_flat["labels"] > 0.5).astype(np.int32)
+    amplifier = MetaAmplifier(seed=seed, threads=args.threads)
+    amplifier.fit(inner_features, inner_binary)
+    outer_flat = flat_from_predictions(
+        valid_ids, data, {v: outer_preds[v] for v in valid_ids}
+    )
+    outer_features = meta_matrix(
+        outer_flat["probabilities"], outer_flat["vision"], inner_weights,
+        outer_flat["offsets"], ranks=True,
+    )
+    probabilities = amplifier.predict_proba(outer_features)[:, 1]
+    result = {}
+    for index, video_id in enumerate(valid_ids):
+        start = int(outer_flat["offsets"][index])
+        stop = int(outer_flat["offsets"][index + 1])
+        result[video_id] = {
+            "probabilities": probabilities[start:stop].astype(np.float32)
+        }
+    return result
+
+
 def train(args):
     started = time.time()
     data = load_data(args.cache, args.embed_cache)
@@ -645,6 +832,7 @@ def train(args):
     gates = []
     fold_rows = []
     engine_seconds = {}
+    nested_meta = {}
 
     for fold, (train_index, valid_index) in enumerate(
         splitter.split(video_ids, np.zeros(len(video_ids)), persons), start=1
@@ -663,53 +851,32 @@ def train(args):
             flush=True,
         )
         fold_started = time.time()
-        pca = fit_pca(
-            train_ids, data, components=VISION_DIM, seed=args.seed + fold
-        )
-        norm = fit_scalar_norm(train_ids, data, seed=args.seed + fold)
-        engine = train_vision(
-            train_ids, data, pca, epochs=args.epochs, seed=args.seed + fold,
-            norm=norm,
-        )
-        calibrator = fit_vision_calibrator(
-            engine, train_ids, data, pca, norm, seed=args.seed + fold
-        )
-        neural_train = neural_or_zeros(
-            train_ids, data,
-            predict_vision(
-                [engine], train_ids, data, pca, norm=norm,
-                calibrators=[calibrator],
-            )
-        )
-        neural_valid = neural_or_zeros(
-            valid_ids, data,
-            predict_vision(
-                [engine], valid_ids, data, pca, norm=norm,
-                calibrators=[calibrator],
-            )
+        pca, norm, engine, calibrator = fit_vision_models(
+            train_ids, data, args, args.seed + fold
         )
         print("  vision engine trained in %.1f s" % (time.time() - fold_started), flush=True)
-        rows_train, labels_train = stack_rows(train_ids, data, neural_train)
-        bank = EngineBank(seed=args.seed + fold, threads=args.threads)
-        bank.fit(rows_train, labels_train)
+        bank, gate = fit_tabular_bank(
+            train_ids, data, pca, norm, engine, calibrator,
+            args.seed + fold, args.threads,
+        )
         for name, seconds in bank.train_seconds.items():
             engine_seconds.setdefault(name, []).append(seconds)
-        for video_id in valid_ids:
-            rows = stack_matrix(data[video_id]["tabular"], neural_valid[video_id])
-            oof[video_id] = {
-                "engines": bank.predict(rows),
-                "vision": neural_valid[video_id],
-            }
-        del bank
-        del rows_train
-        gate = build_gate(
-            [data[v]["summary"] for v in train_ids],
-            [1 if data[v]["has_positive"] else 0 for v in train_ids],
+        valid_preds = predict_base_map(
+            bank, engine, calibrator, pca, norm, gate, valid_ids, data
         )
         for video_id in valid_ids:
-            oof[video_id]["gate"] = float(
-                gate.predict_proba([data[video_id]["summary"]])[0, 1]
+            oof[video_id] = valid_preds[video_id]
+        if getattr(args, "nested_oof", True):
+            nested = nested_fold_meta(
+                train_ids, valid_ids, data, args, args.seed + fold, oof
             )
+            nested_meta.update(nested)
+            print(
+                "  nested meta fold %d produced %d videos"
+                % (fold, len(nested)),
+                flush=True,
+            )
+        del bank
         vision_engines.append(engine)
         pcas.append(pca)
         norms.append(norm)
@@ -772,6 +939,20 @@ def train(args):
         % (best["score"], savings),
         flush=True,
     )
+    nested_best = None
+    if getattr(args, "nested_oof", True) and len(nested_meta) == len(video_ids):
+        nested_vector = np.concatenate(
+            [nested_meta[v]["probabilities"] for v in video_ids]
+        )
+        nested_flat = dict(flat)
+        nested_flat["probabilities"] = np.ascontiguousarray(
+            nested_vector.astype(np.float64)
+        )
+        nested_best = tune_flat(nested_flat, "nested_meta")
+        print(
+            "Nested person-grouped meta F1: %.4f" % nested_best["score"],
+            flush=True,
+        )
     vision_map = {v: cached[v]["vision"] for v in video_ids}
     rows_all, labels_all = stack_rows(video_ids, data, vision_map)
     print("Training final 9-engine bank on all %d videos" % len(video_ids), flush=True)
@@ -822,6 +1003,10 @@ def train(args):
                 name: float(np.mean(values)) for name, values in engine_seconds.items()
             },
             "oof_f1": float(best["score"]),
+            "nested_oof_f1": (
+                None if nested_best is None else float(nested_best["score"])
+            ),
+            "nested_tuned": nested_best,
             "stage0_savings_percent": float(savings),
             "videos": len(video_ids),
             "people": len(set(persons.tolist())),
@@ -1013,6 +1198,19 @@ def parse_args(argv=None):
         "--skip-handy",
         action="store_true",
         help="Skip HandyMechanics artifact export/training after base training",
+    )
+    parser.add_argument(
+        "--nested-oof",
+        dest="nested_oof",
+        action="store_true",
+        default=True,
+        help="Use inner-only base OOF for nested meta validation (default)",
+    )
+    parser.add_argument(
+        "--no-nested-oof",
+        dest="nested_oof",
+        action="store_false",
+        help="Skip nested inner training when only artifacts are needed",
     )
     return parser.parse_args(argv)
 

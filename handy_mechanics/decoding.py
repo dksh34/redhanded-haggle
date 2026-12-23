@@ -299,6 +299,148 @@ def moving_average_smooth(probability, window=3):
     return np.clip(smoothed, 0.0, 1.0).astype(np.float32)
 
 
+@njit(cache=True)
+def _simple_video_score(
+    probabilities, duration, threshold, min_len, smooth_window, starts, ends
+):
+    """Match decode_threshold and return (overlap, predicted_length)."""
+    steps = probabilities.shape[0]
+    if steps == 0:
+        return 0.0, 0.0
+    window = int(smooth_window)
+    if window < 1:
+        window = 1
+    if window > steps:
+        window = steps
+    half = window // 2
+    right = window - 1 - half
+    limit = steps
+    if duration > 0.0:
+        ceil_duration = int(np.ceil(duration))
+        if ceil_duration < limit:
+            limit = ceil_duration
+    found = 0.0
+    predicted = 0.0
+    index = 0
+    while index < limit:
+        # Centred mean with edge replication, matching moving_average_smooth.
+        total = 0.0
+        count = 0
+        start_index = index - half
+        stop_index = index + right
+        for offset in range(start_index, stop_index + 1):
+            position = offset
+            if position < 0:
+                position = 0
+            elif position >= steps:
+                position = steps - 1
+            total += probabilities[position]
+            count += 1
+        value = total / count
+        if value < threshold:
+            index += 1
+            continue
+        end = index + 1
+        while end < limit:
+            total_end = 0.0
+            count_end = 0
+            for offset in range(end - half, end + right + 1):
+                position = offset
+                if position < 0:
+                    position = 0
+                elif position >= steps:
+                    position = steps - 1
+                total_end += probabilities[position]
+                count_end += 1
+            if total_end / count_end < threshold:
+                break
+            end += 1
+        if end - index >= min_len:
+            start_time = round(float(index), 3)
+            end_time = float(end)
+            if duration > 0.0 and end_time > duration:
+                end_time = duration
+            end_time = round(end_time, 3)
+            if end_time > start_time:
+                predicted += end_time - start_time
+                for other in range(starts.shape[0]):
+                    low_edge = start_time
+                    high_edge = end_time
+                    if starts[other] > low_edge:
+                        low_edge = starts[other]
+                    if ends[other] < high_edge:
+                        high_edge = ends[other]
+                    if high_edge > low_edge:
+                        found += high_edge - low_edge
+        index = end
+    return found, predicted
+
+
+@njit(cache=True)
+def simple_score_grid(
+    probabilities,
+    video_offsets,
+    durations,
+    truth_starts,
+    truth_ends,
+    truth_offsets,
+    gate_probabilities,
+    gate_grid,
+    threshold_grid,
+    minlen_grid,
+    smooth_grid,
+):
+    """Competition F1 grid for the deployed simple threshold decoder."""
+    shape = (
+        gate_grid.shape[0],
+        threshold_grid.shape[0],
+        minlen_grid.shape[0],
+        smooth_grid.shape[0],
+    )
+    scores = np.zeros(shape, dtype=np.float64)
+    videos = video_offsets.shape[0] - 1
+    for a in range(shape[0]):
+        gate_threshold = gate_grid[a]
+        for b in range(shape[1]):
+            threshold = threshold_grid[b]
+            for c in range(shape[2]):
+                min_len = int(minlen_grid[c])
+                for d in range(shape[3]):
+                    smooth_window = int(smooth_grid[d])
+                    found = 0.0
+                    predicted_length = 0.0
+                    actual_length = 0.0
+                    for video in range(videos):
+                        start_offset = video_offsets[video]
+                        stop_offset = video_offsets[video + 1]
+                        starts = truth_starts[
+                            truth_offsets[video]:truth_offsets[video + 1]
+                        ]
+                        ends = truth_ends[
+                            truth_offsets[video]:truth_offsets[video + 1]
+                        ]
+                        for other in range(starts.shape[0]):
+                            actual_length += ends[other] - starts[other]
+                        if gate_probabilities[video] >= gate_threshold:
+                            video_found, video_predicted = _simple_video_score(
+                                probabilities[start_offset:stop_offset],
+                                durations[video],
+                                threshold,
+                                min_len,
+                                smooth_window,
+                                starts,
+                                ends,
+                            )
+                            found += video_found
+                            predicted_length += video_predicted
+                    total = actual_length + predicted_length
+                    if total <= 0.0:
+                        scores[a, b, c, d] = 1.0
+                    else:
+                        scores[a, b, c, d] = 2.0 * found / total
+    return scores
+
+
 def decode_threshold(probability, duration, threshold=0.10, min_len=2,
                      smooth_window=3):
     """Simple, stable decoder: smooth and threshold calibrated probabilities."""
