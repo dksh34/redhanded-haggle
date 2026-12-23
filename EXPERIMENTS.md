@@ -109,3 +109,13 @@ decoder tuning code:
 The soft gate improves both the tune and report person splits. `predict.py`
 skips the merge when `category_model.txt`, `category_meta.json`, or frame
 features are missing. It never imports torch and uses no network.
+
+Hidden test result: the merged soft gate scored 0.6663 F1, down from 0.6862
+for the saved temporal model alone. The gate was removed from `predict.py` to
+restore the previous best model. The category table, script, and model files
+stay in the repo, but inference does not load them.
+
+| Model | Hidden F1 |
+|---|---:|
+| Saved temporal model (kept) | 0.6862 |
+| Saved temporal + category soft gate | 0.6663 |

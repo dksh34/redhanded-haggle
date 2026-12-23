@@ -54,10 +54,6 @@ _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
 _CLIP_ALPHA_DEFAULT = 0.10
-_CATEGORY_MODEL = None
-_CATEGORY_CHECKED = False
-_CATEGORY_GOOD_INDEX = None
-CATEGORY_GAMMA = 2.0
 
 
 def _natural_key(text):
@@ -653,97 +649,6 @@ def _get_clip_model(train_dir=None):
     return _CLIP_MODEL
 
 
-def apply_category_scale(probability, good_probability,
-                         gamma=CATEGORY_GAMMA):
-    """Scale a temporal curve down when the video looks like a good video."""
-    values = np.asarray(probability, dtype=np.float32).reshape(-1)
-    good = min(1.0, max(0.0, float(good_probability)))
-    scale = (1.0 - good) ** float(gamma)
-    return (values * scale).astype(np.float32)
-
-
-def _load_category_model():
-    global _CATEGORY_MODEL, _CATEGORY_CHECKED, _CATEGORY_GOOD_INDEX
-    if _CATEGORY_CHECKED:
-        return _CATEGORY_MODEL
-    _CATEGORY_CHECKED = True
-    model_path = os.path.join(BASE_DIR, "category_model.txt")
-    meta_path = os.path.join(BASE_DIR, "category_meta.json")
-    if not (os.path.isfile(model_path) and os.path.isfile(meta_path)):
-        return None
-    try:
-        import lightgbm as lgb
-
-        with open(meta_path, "r", encoding="utf-8") as handle:
-            meta = json.load(handle)
-        categories = [str(name) for name in meta.get("categories", [])]
-        if "good" not in categories:
-            return None
-        booster = lgb.Booster(model_file=model_path)
-        _CATEGORY_GOOD_INDEX = categories.index("good")
-        _CATEGORY_MODEL = booster
-    except Exception as exc:
-        print(
-            "WARNING: category model skipped (%s)" % exc,
-            file=sys.stderr,
-        )
-        _CATEGORY_MODEL = None
-    return _CATEGORY_MODEL
-
-
-def _category_feature_vector(frame_df, duration):
-    """Build the per-video summary and quantile vector for the category model."""
-    columns = [
-        column
-        for column in FEATURE_COLS + TEMPORAL_COLS
-        if column in frame_df.columns
-    ]
-    scalar_cols = [
-        column for column in FEATURE_COLS if column in frame_df.columns
-    ]
-    temporal_cols = [
-        column for column in TEMPORAL_COLS if column in frame_df.columns
-    ]
-    if not columns or not scalar_cols:
-        return None
-    frame = frame_df
-    if "second" in frame.columns:
-        frame = frame.sort_values("second").reset_index(drop=True)
-    matrix = frame[columns].to_numpy(dtype=np.float32)
-    matrix = np.nan_to_num(matrix, nan=0.0, posinf=0.0, neginf=0.0)
-    if matrix.shape[0] == 0:
-        return None
-    scalars = frame[scalar_cols].to_numpy(dtype=np.float32)
-    temporal = (
-        frame[temporal_cols].to_numpy(dtype=np.float32)
-        if temporal_cols
-        else np.zeros((matrix.shape[0], 0), dtype=np.float32)
-    )
-    if "duration" in frame.columns:
-        use_duration = float(frame["duration"].iloc[0])
-    else:
-        use_duration = float(duration)
-    summary = video_summary(scalars, temporal, use_duration)
-    quantiles = np.quantile(
-        matrix, [0.05, 0.25, 0.5, 0.75, 0.95], axis=0
-    ).reshape(-1)
-    return np.concatenate([summary, quantiles]).astype(np.float32).reshape(1, -1)
-
-
-def _category_good_probability(frame_df, duration):
-    booster = _load_category_model()
-    if booster is None or _CATEGORY_GOOD_INDEX is None:
-        return None
-    features = _category_feature_vector(frame_df, duration)
-    if features is None:
-        return None
-    probability = np.asarray(booster.predict(features), dtype=np.float32)
-    probability = probability.reshape(-1)
-    if probability.size <= _CATEGORY_GOOD_INDEX:
-        return None
-    return float(probability[_CATEGORY_GOOD_INDEX])
-
-
 def _align_curve(values, steps):
     values = np.asarray(values, dtype=np.float32).reshape(-1)
     if values.size == 0:
@@ -1272,26 +1177,7 @@ def predict_record(record, test_dir=None):
                 % (record.get("video_id"), exc),
                 file=sys.stderr,
             )
-    category_used = False
-    category_good = 0.0
-    if frame_df is not None and probability.size > 0:
-        try:
-            good_probability = _category_good_probability(
-                frame_df, effective_duration
-            )
-            if good_probability is not None:
-                probability = apply_category_scale(
-                    probability, good_probability
-                )
-                category_used = True
-                category_good = float(good_probability)
-        except Exception as exc:
-            print(
-                "WARNING: category merge skipped for %s (%s)"
-                % (record.get("video_id"), exc),
-                file=sys.stderr,
-            )
-    if clip_used or category_used:
+    if clip_used:
         segments = decode_threshold(
             probability,
             effective_duration,
@@ -1307,8 +1193,6 @@ def predict_record(record, test_dir=None):
         "clip_blend": bool(clip_used),
         "clip_alpha": float(clip_alpha),
         "clip_mean": float(clip_mean),
-        "category_merge": bool(category_used),
-        "category_good": float(category_good),
     }
 
 
