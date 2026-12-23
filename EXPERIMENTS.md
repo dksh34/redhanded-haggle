@@ -66,3 +66,23 @@ calibration and fractional neural targets) was also run in a temporary copy:
 The code fixes (duration, static pauses, held-out calibration, nested validation,
 fractional targets, decoder-matched tuning and separate no-vision decoder
 parameters) remain in the source for future retrains.
+
+### Video categories
+
+All 6,060 metadata videos were categorized by slacking duration share:
+
+- good: 4,987 videos (`segments` empty)
+- good_half_bad: 950 videos (0 < slack share <= 50%)
+- bad: 123 videos (slack share > 50%)
+
+For the 3,000 extracted videos: good 2,189, good_half_bad 723, bad 88.
+
+A 3-class LightGBM model over per-video summary and quantile features
+(person-grouped 5-fold CV, 2,952 videos):
+
+- Best grouped CV accuracy: 0.7353 at 1150 trees.
+- Grouped CV accuracy at the tree count whose training accuracy is 0.9127:
+  0.6833.
+- The 90-94% target was met on training accuracy only. Grouped CV stayed near
+  74%, because good and good_half_bad videos overlap strongly in the summary
+  features. The category model does not change the temporal F1 predictor.

@@ -1,0 +1,25 @@
+{
+  "categories": [
+    "good",
+    "good_half_bad",
+    "bad"
+  ],
+  "half_bad_limit": 0.5,
+  "n_videos": 3000,
+  "counts": {
+    "good": 2189,
+    "good_half_bad": 723,
+    "bad": 88
+  },
+  "folds": 5,
+  "cv_accuracy": 0.7353333333333333,
+  "best_iteration": 1150,
+  "chosen_iteration": 110,
+  "train_accuracy": 0.9126666666666666,
+  "cv_accuracy_at_chosen": 0.6833333333333333,
+  "target_accuracy": [
+    0.9,
+    0.94
+  ],
+  "model_file": "category_model.txt"
+}
