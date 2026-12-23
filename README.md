@@ -84,6 +84,9 @@ predict.py              offline inference (reads test/, writes predictions.csv)
 redhanded_weights.npz   exported NumPy weights
 redhanded_meta.json     exported metadata
 boosters/               native LightGBM / XGBoost / CatBoost files
+categorize_videos.py    video categories and video-level category model
+category_model.txt      trained LightGBM category model
+category_meta.json      category model metadata
 ```
 
 ## Training
@@ -117,8 +120,10 @@ python categorize_videos.py --metadata train.json --cache features_cache.pkl
 It writes `video_categories.csv`, `category_model.txt`, and
 `category_meta.json`. Categories: `good` (no slacking segment),
 `good_half_bad` (some slacking, at most 50% of the duration), and `bad`
-(slacking over 50% of the duration). The category model is separate from the
-temporal segmentation predictor.
+(slacking over 50% of the duration). `predict.py` merges this model into the
+temporal predictor as a soft gate: it multiplies the probability curve by
+`(1 - p_good)^2` before decoding. If the category files or frame features are
+missing, the merge is skipped.
 
 ## Test inference
 
@@ -146,8 +151,8 @@ the current directory, then:
      frames probability curve; if training vectors are absent or widths differ,
      the CLIP branch is skipped automatically,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
-   calibration + simple threshold decoding (3 s smoothing, threshold 0.10,
-   minimum run 2 s),
+   calibration, applies the category soft gate, and runs simple threshold
+   decoding (3 s smoothing, threshold 0.10, minimum run 2 s),
 4. writes `predictions.csv` next to `predict.py` with exactly the columns
    `id,start,end` (one row per predicted segment; videos with no segment have
    no row):
