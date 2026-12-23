@@ -153,18 +153,25 @@ def safe_duration(record):
         return 0.0
 
 
-def label_second(segments, second, duration):
-    """1 when the [second, second + 1) bucket overlaps a clamped segment."""
+def label_second_fraction(segments, second, duration):
+    """Fraction of [second, second + 1) covered by clamped truth segments."""
     start_of_second = float(second)
-    end_of_second = float(second) + 1.0
+    end_of_second = start_of_second + 1.0
+    covered = 0.0
     for segment in segments or []:
         start = max(0.0, float(segment[0]))
         end = min(float(duration), float(segment[1]))
         if end <= start:
             continue
-        if start_of_second < end and end_of_second > start:
-            return 1
-    return 0
+        overlap = min(end_of_second, end) - max(start_of_second, start)
+        if overlap > 0.0:
+            covered += overlap
+    return float(min(1.0, max(0.0, covered)))
+
+
+def label_second(segments, second, duration):
+    """1 when the [second, second + 1) bucket overlaps a clamped segment."""
+    return 1 if label_second_fraction(segments, second, duration) > 0.0 else 0
 
 
 def smooth_probabilities(probabilities, window=3):
@@ -535,11 +542,18 @@ def _process_record(
             label_second(record.get("segments", []), int(second), effective)
             for second in frame_df["second"]
         ]
+        frame_df["label_fraction"] = [
+            label_second_fraction(
+                record.get("segments", []), int(second), effective
+            )
+            for second in frame_df["second"]
+        ]
         for column in frame_df.columns:
             if column not in ("video_id", "person"):
                 frame_df[column] = frame_df[column].astype(np.float32)
         frame_df["second"] = frame_df["second"].astype(np.int32)
         frame_df["label"] = frame_df["label"].astype(np.int8)
+        frame_df["label_fraction"] = frame_df["label_fraction"].astype(np.float32)
         return frame_df, thumbs, embeddings, None
     except Exception as exc:
         return None, None, None, "%s: %s" % (record_id, exc)

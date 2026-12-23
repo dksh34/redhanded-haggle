@@ -64,6 +64,88 @@ def test_corrupted_video_graceful():
         os.remove(path)
 
 
+def test_fractional_labels_static_pause_and_decode_grid():
+    import tempfile
+
+    import pandas as pd
+
+    from engine.color_light import consecutive_static_pause, frame_features
+    from extract_features import FEATURE_COLS, TEMPORAL_COLS, label_second_fraction
+    from handy_mechanics.decoding import decode_threshold, simple_score_grid
+    from train import load_data, split_person_holdout
+
+    segments = [[10.1, 10.9], [12.0, 12.5]]
+    assert abs(label_second_fraction(segments, 10, 20) - 0.8) < 1e-9
+    assert abs(label_second_fraction(segments, 11, 20)) < 1e-9
+    assert abs(label_second_fraction(segments, 12, 20) - 0.5) < 1e-9
+
+    frames = [
+        np.random.RandomState(index).randint(0, 255, (32, 32, 3), dtype=np.uint8)
+        for index in range(4)
+    ]
+    frames += [frames[-1].copy() for _ in range(4)]
+    rows = frame_features(frames)
+    raw_motion = np.asarray([row["motion"] for row in rows])
+    expected_pause = consecutive_static_pause(raw_motion, 0.01)
+    got_pause = np.asarray([row["static_pause"] for row in rows])
+    assert np.allclose(got_pause, expected_pause)
+
+    probabilities = np.asarray([0.9, 0.9, 0.2, 0.2, 0.9, 0.9, 0.9], dtype=np.float64)
+    segments = decode_threshold(probabilities, 6.5, threshold=0.5,
+                                min_len=2, smooth_window=1)
+    found = max(0.0, min(segments[0][1], 3.0) - max(segments[0][0], 1.0))
+    predicted = sum(end - start for start, end in segments)
+    actual = 2.0
+    expected = 2.0 * found / (actual + predicted)
+    score = simple_score_grid(
+        probabilities,
+        np.asarray([0, probabilities.size], dtype=np.int64),
+        np.asarray([6.5]),
+        np.asarray([1.0]),
+        np.asarray([3.0]),
+        np.asarray([0, 1], dtype=np.int64),
+        np.asarray([0.5]),
+        np.asarray([0.5]),
+        np.asarray([0.5]),
+        np.asarray([2]),
+        np.asarray([1]),
+    )[0, 0, 0, 0]
+    assert abs(score - expected) < 1e-9
+
+    columns = list(FEATURE_COLS) + list(TEMPORAL_COLS) + [
+        "duration", "second", "video_id", "person", "label", "label_fraction"
+    ]
+    frame = pd.DataFrame(
+        [[0.0] * len(columns) for _ in range(13)], columns=columns
+    )
+    frame["video_id"] = "vid"
+    frame["person"] = "person"
+    frame["second"] = np.arange(13)
+    frame["duration"] = 12.5
+    frame["label"] = 1.0
+    frame["label_fraction"] = 0.4
+    with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as handle:
+        path = handle.name
+    try:
+        frame.to_pickle(path)
+        data = load_data(path, embed_path="")
+        assert data["vid"]["duration"] == 12.5
+        assert abs(data["vid"]["soft_labels"][0] - 0.4) < 1e-6
+    finally:
+        os.remove(path)
+
+    data_people = {
+        str(index): {"person": "p%d" % (index % 10)} for index in range(50)
+    }
+    fit_ids, held_ids = split_person_holdout(
+        list(data_people), data_people, fraction=0.2, seed=1
+    )
+    assert fit_ids and held_ids
+    fit_people = set(data_people[v]["person"] for v in fit_ids)
+    held_people = set(data_people[v]["person"] for v in held_ids)
+    assert not (fit_people & held_people)
+
+
 def test_ensemble10_stack_and_meta():
     from engine.ensemble10 import (
         MetaAmplifier,
