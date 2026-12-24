@@ -119,3 +119,51 @@ stay in the repo, but inference does not load them.
 |---|---:|
 | Saved temporal model (kept) | 0.6862 |
 | Saved temporal + category soft gate | 0.6663 |
+
+The 0.6663 run also used the raw-motion `static_pause` change, while the saved
+model and cache used centred motion. `engine/color_light.py` was restored to
+the centred-motion definition before the next retrain.
+
+### Full-data aligned retrain and category gate v2
+
+Features and 1024-d embeddings were extracted for all 6,060 metadata videos.
+The temporal split uses 6,009 videos from 420 people (the remaining videos have
+too few steps). The category model uses 663 features (summary, quantiles, and
+43 motion-shape features), 3 seeded balanced LightGBM boosters, 450 trees
+chosen by grouped-CV macro F1, and a Platt calibrator for `p_good`.
+
+Category model, 10 reference videos per category held out (6,030 train videos):
+
+- Grouped 5-fold CV: accuracy 0.7839, macro F1 0.5138, logloss 0.5182.
+- Held-out reference 30 videos: accuracy 0.5667, macro F1 0.5548.
+- Calibrator: slope 0.5601, intercept 0.9562.
+
+Temporal and HandyMechanics training used `--zero-vision` to match hidden
+inference, where the 512-d CLIP vectors are ignored by the 1024-d base path.
+The 5-fold person-grouped base OOF `competition_f1` was 0.4452 (10 engines,
+gate 0.45). HandyMechanics simple-decoder tuning selected gate 0.05 for the
+no-vision path.
+
+Local estimate from 5,968 person-grouped OOF videos (category OOF covers 5,939
+of them; calibrated `p_good`; gate threshold 0.05):
+
+| Strategy | All F1 | Positive-only F1 | Tune F1 | Report F1 |
+|---|---:|---:|---:|---:|
+| New aligned temporal + Handy, no category gate | 0.4240 | 0.5094 | 0.4332 | 0.3460 |
+| Soft gate gamma 0.75, floor 0.00 | 0.4623 | 0.4944 | 0.4664 | 0.4233 |
+| Soft gate gamma 1.50, floor 0.30 (kept) | 0.4654 | 0.4969 | 0.4694 | 0.4282 |
+| Soft gate gamma 2.00, floor 0.35 | 0.4643 | 0.4963 | 0.4687 | 0.4240 |
+
+Decoder settings for the kept row: threshold 0.10, min_len 3, smoothing 3.
+The no-vision minimum run length changed from 2 to 3, threshold 0.10 and
+smoothing 3 stay unchanged. Settings were tuned on the tune split and checked
+on the untouched report split. These local estimates exclude the CLIP blend,
+which is not available offline; the hidden F1 was not measured here.
+
+The old `category_model.txt` was removed. `predict.py` now loads the three
+seeded boosters and reads the merge setting from `category_meta.json`.
+
+| Model | Hidden F1 |
+|---|---:|
+| Saved temporal model (`fe092bc`) | 0.6862 |
+| Full-data aligned retrain + calibrated category gate v2 | not measured locally |

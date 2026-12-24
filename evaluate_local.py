@@ -48,15 +48,35 @@ def load_curves(path, key="probability_no_vision"):
     }
 
 
-def load_category_oof(path):
+def _calibrate_good(probability, calibrator):
+    values = np.asarray(probability, dtype=np.float64).reshape(-1)
+    if not calibrator:
+        return values
+    clipped = np.clip(values, 1e-5, 1.0 - 1e-5)
+    logit = np.log(clipped / (1.0 - clipped))
+    z = (
+        logit * float(calibrator.get("slope", 1.0))
+        + float(calibrator.get("intercept", 0.0))
+    )
+    z = np.clip(z, -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-z))
+
+
+def load_category_oof(path, meta_path=None):
     if not path:
         return {}
     with open(path, "rb") as handle:
         payload = pickle.load(handle)
+    calibrator = payload.get("good_calibrator")
+    if meta_path:
+        with open(meta_path, "rb") as handle:
+            meta = json.load(handle)
+        calibrator = meta.get("good_calibrator") or calibrator
     ids = [str(value) for value in payload["ids"]]
     probability = np.asarray(payload["probability"], dtype=np.float64)
+    good = _calibrate_good(probability[:, 0], calibrator)
     return {
-        video_id: probability[index] for index, video_id in enumerate(ids)
+        video_id: good[index] for index, video_id in enumerate(ids)
     }
 
 
@@ -150,6 +170,7 @@ def parse_args(argv=None):
         help="Pickle with HandyMechanics out-of-fold curves",
     )
     parser.add_argument("--category-oof", default=None)
+    parser.add_argument("--category-meta", default=None)
     parser.add_argument("--gate-threshold", type=float, default=0.10)
     parser.add_argument("--threshold", type=float, default=0.10)
     parser.add_argument("--min-len", type=int, default=2)
@@ -166,9 +187,9 @@ def main(argv=None):
     if not video_ids:
         raise SystemExit("No matching OOF videos and curves")
     tune_ids, report_ids = _split_tune_report(records, video_ids, seed=42)
-    category_oof = load_category_oof(args.category_oof)
+    category_oof = load_category_oof(args.category_oof, args.category_meta)
     good_map = {
-        video_id: float(category_oof[video_id][0])
+        video_id: float(category_oof[video_id])
         for video_id in video_ids
         if video_id in category_oof
     }
