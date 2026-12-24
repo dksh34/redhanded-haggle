@@ -19,6 +19,7 @@ def main(argv=None):
         help="Re-export base artifacts from model.joblib and redhanded_engine.pt",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--oof-out", default=None)
     args = parser.parse_args(argv)
     base_dir = os.path.abspath(args.base_dir)
     if args.export_base or not os.path.exists(
@@ -30,7 +31,9 @@ def main(argv=None):
     from handy_mechanics.training import train_handy
 
     started = time.time()
-    handy_meta, sizes = train_handy(base_dir, seed=args.seed)
+    handy_meta, sizes = train_handy(
+        base_dir, seed=args.seed, oof_out=args.oof_out
+    )
     print("HandyMechanics training finished in %.1f s" % (time.time() - started))
     print("OOF competition_f1: %.4f" % handy_meta["cv"]["oof_competition_f1"])
     print("Artifact sizes: %s" % sizes)
