@@ -178,6 +178,18 @@ def test_ensemble10_stack_and_meta():
     assert net.predict_proba(features).shape == (240, 2)
 
 
+def test_category_merge_scaling():
+    from predict import apply_category_scale
+
+    curve = np.asarray([0.1, 0.5, 0.9], dtype=np.float32)
+    assert np.allclose(apply_category_scale(curve, 0.5, gamma=2.0), curve * 0.25)
+    assert np.allclose(apply_category_scale(curve, 1.0), np.zeros_like(curve))
+    assert np.allclose(apply_category_scale(curve, 0.0), curve)
+    assert np.allclose(
+        apply_category_scale(curve, 1.0, floor=0.5), curve * 0.5
+    )
+
+
 def test_video_category_rules():
     from categorize_videos import category_for_record
 

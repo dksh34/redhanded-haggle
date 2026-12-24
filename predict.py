@@ -54,6 +54,11 @@ _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
 _CLIP_ALPHA_DEFAULT = 0.10
+_CATEGORY_MODEL = None
+_CATEGORY_META = None
+_CATEGORY_CHECKED = False
+CATEGORY_GAMMA = 1.0
+CATEGORY_FLOOR = 0.0
 
 
 def _natural_key(text):
@@ -649,6 +654,100 @@ def _get_clip_model(train_dir=None):
     return _CLIP_MODEL
 
 
+def apply_category_scale(probability, good_probability,
+                         gamma=CATEGORY_GAMMA, floor=CATEGORY_FLOOR):
+    """Scale a temporal curve down when the video looks like a good video."""
+    values = np.asarray(probability, dtype=np.float32).reshape(-1)
+    good = min(1.0, max(0.0, float(good_probability)))
+    base = min(1.0, max(0.0, float(floor)))
+    scale = base + (1.0 - base) * ((1.0 - good) ** float(gamma))
+    return (values * scale).astype(np.float32)
+
+
+def _load_category_model():
+    global _CATEGORY_MODEL, _CATEGORY_META, _CATEGORY_CHECKED
+    if _CATEGORY_CHECKED:
+        return _CATEGORY_MODEL, _CATEGORY_META
+    _CATEGORY_CHECKED = True
+    meta_path = os.path.join(BASE_DIR, "category_meta.json")
+    if not os.path.isfile(meta_path):
+        return None, None
+    try:
+        import lightgbm as lgb
+
+        with open(meta_path, "r", encoding="utf-8") as handle:
+            meta = json.load(handle)
+        categories = [str(name) for name in meta.get("categories", [])]
+        if "good" not in categories:
+            return None, None
+        files = meta.get("model_files") or []
+        if not files and meta.get("model_file"):
+            files = [meta["model_file"]]
+        models = []
+        for filename in files:
+            model_path = os.path.join(
+                BASE_DIR, os.path.basename(str(filename))
+            )
+            if os.path.isfile(model_path):
+                models.append(lgb.Booster(model_file=model_path))
+        if not models:
+            return None, None
+        _CATEGORY_MODEL = models
+        _CATEGORY_META = meta
+    except Exception as exc:
+        print(
+            "WARNING: category model skipped (%s)" % exc,
+            file=sys.stderr,
+        )
+        _CATEGORY_MODEL = None
+        _CATEGORY_META = None
+    return _CATEGORY_MODEL, _CATEGORY_META
+
+
+def _category_good_probability(frame_df, duration):
+    models, meta = _load_category_model()
+    if not models or meta is None or frame_df is None:
+        return None
+    try:
+        from categorize_videos import video_category_features
+
+        features = video_category_features(frame_df, duration)
+    except Exception:
+        return None
+    if features is None:
+        return None
+    if int(meta.get("feature_version", 0)) != 2:
+        return None
+    expected = int(meta.get("feature_dim", features.shape[0]))
+    if int(features.shape[0]) != expected:
+        return None
+    categories = [str(name) for name in meta.get("categories", [])]
+    if "good" not in categories:
+        return None
+    matrix = np.asarray(features, dtype=np.float32).reshape(1, -1)
+    probability = np.mean(
+        [
+            np.asarray(model.predict(matrix), dtype=np.float64).reshape(-1)
+            for model in models
+        ],
+        axis=0,
+    )
+    if probability.size != len(categories):
+        return None
+    good = float(probability[categories.index("good")])
+    calibrator = meta.get("good_calibrator") or {}
+    if calibrator:
+        clipped = min(1.0 - 1e-5, max(1e-5, good))
+        logit = np.log(clipped / (1.0 - clipped))
+        z = (
+            logit * float(calibrator.get("slope", 1.0))
+            + float(calibrator.get("intercept", 0.0))
+        )
+        z = max(-30.0, min(30.0, float(z)))
+        good = float(1.0 / (1.0 + np.exp(-z)))
+    return good
+
+
 def _align_curve(values, steps):
     values = np.asarray(values, dtype=np.float32).reshape(-1)
     if values.size == 0:
@@ -1177,7 +1276,36 @@ def predict_record(record, test_dir=None):
                 % (record.get("video_id"), exc),
                 file=sys.stderr,
             )
-    if clip_used:
+    category_used = False
+    category_good = 0.0
+    category_models, category_meta = _load_category_model()
+    merge = (category_meta or {}).get("merge") or {}
+    if (
+        category_models
+        and frame_df is not None
+        and probability.size > 0
+        and bool(merge.get("enabled", False))
+    ):
+        try:
+            good_probability = _category_good_probability(
+                frame_df, effective_duration
+            )
+            if good_probability is not None:
+                probability = apply_category_scale(
+                    probability,
+                    good_probability,
+                    gamma=float(merge.get("gamma", CATEGORY_GAMMA)),
+                    floor=float(merge.get("floor", CATEGORY_FLOOR)),
+                )
+                category_used = True
+                category_good = float(good_probability)
+        except Exception as exc:
+            print(
+                "WARNING: category merge skipped for %s (%s)"
+                % (record.get("video_id"), exc),
+                file=sys.stderr,
+            )
+    if clip_used or category_used:
         segments = decode_threshold(
             probability,
             effective_duration,
@@ -1193,6 +1321,8 @@ def predict_record(record, test_dir=None):
         "clip_blend": bool(clip_used),
         "clip_alpha": float(clip_alpha),
         "clip_mean": float(clip_mean),
+        "category_merge": bool(category_used),
+        "category_good": float(category_good),
     }
 
 
@@ -1271,6 +1401,7 @@ def main(argv=None):
     if args.limit:
         records = records[: int(args.limit)]
     _train_clip_model(args.train_dir)
+    _load_category_model()
     rows = []
     failures = 0
     for record in records:
