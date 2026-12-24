@@ -815,15 +815,15 @@
       }
     ],
     "decoder_params": [
-      0.18,
-      0.13,
+      0.2,
+      0.15000000000000002,
       0.0,
       0.0,
       0.0,
-      4.0
+      3.0
     ],
-    "simple_threshold": 0.18,
-    "simple_min_len": 4,
+    "simple_threshold": 0.2,
+    "simple_min_len": 3,
     "simple_smooth_window": 5,
     "simple_threshold_no_vision": 0.1,
     "simple_min_len_no_vision": 3,
@@ -843,7 +843,7 @@
     "remaker_clip": 20.0,
     "remaker_jitter": 3,
     "gold_temperature": 0.12,
-    "online_seconds": 2.555630683898926,
+    "online_seconds": 2.6844353675842285,
     "online_curve": [
       [
         500,
@@ -902,63 +902,63 @@
           "fold": 1,
           "train_features": 2387,
           "valid_videos": 1194,
-          "seconds": 23.422892093658447
+          "seconds": 29.487456798553467
         },
         {
           "fold": 2,
           "train_features": 2387,
           "valid_videos": 1194,
-          "seconds": 23.122467041015625
+          "seconds": 28.538644552230835
         },
         {
           "fold": 3,
           "train_features": 2387,
           "valid_videos": 1194,
-          "seconds": 23.175581693649292
+          "seconds": 31.450719356536865
         },
         {
           "fold": 4,
           "train_features": 2388,
           "valid_videos": 1193,
-          "seconds": 23.432642698287964
+          "seconds": 29.39541792869568
         },
         {
           "fold": 5,
           "train_features": 2388,
           "valid_videos": 1193,
-          "seconds": 23.18541169166565
+          "seconds": 29.285687685012817
         }
       ],
       "tuned": {
-        "score": 0.4669138011845413,
-        "tune_score": 0.4669138011845413,
-        "report_score": 0.4058869093725794,
+        "score": 0.47439660081475316,
+        "tune_score": 0.47439660081475316,
+        "report_score": 0.4161020326823436,
         "gate_threshold": 0.05,
-        "simple_threshold": 0.18,
-        "simple_min_len": 4,
+        "simple_threshold": 0.2,
+        "simple_min_len": 3,
         "simple_smooth_window": 5,
-        "high_thresh": 0.18,
-        "low_thresh": 0.13,
+        "high_thresh": 0.2,
+        "low_thresh": 0.15000000000000002,
         "switch_cost": 0.0,
-        "min_len": 4,
+        "min_len": 3,
         "tune_videos": 4868,
         "report_videos": 1100,
         "decoder": "simple_threshold",
-        "semi_markov_score": 0.4669138011845413,
+        "semi_markov_score": 0.47439660081475316,
         "semi_markov_params": [
-          0.18,
-          0.13,
+          0.2,
+          0.15000000000000002,
           0.0,
           0.0,
           0.0,
-          4.0
+          3.0
         ]
       },
-      "oof_competition_f1": 0.4058869093725794,
-      "grid_f1": 0.4669138011845413,
+      "oof_competition_f1": 0.4161020326823436,
+      "grid_f1": 0.47439660081475316,
       "decoder_evaluation": "deployed_simple_threshold",
-      "train_seconds": 120.4061062335968
+      "train_seconds": 152.39618062973022
     },
-    "trained_at": "2026-12-24T19:09:05"
+    "trained_at": "2026-12-24T21:35:08"
   }
 }
