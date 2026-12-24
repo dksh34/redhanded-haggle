@@ -83,7 +83,7 @@ def _load_caches(base_dir):
     return df, oof, embeddings
 
 
-def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS):
+def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS, zero_vision=False):
     """Build per-video record dicts aligned with the OOF cache."""
     started = time.time()
     df, oof, embeddings = _load_caches(base_dir)
@@ -106,7 +106,7 @@ def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS):
         features = frame[FEATURE_COLS].to_numpy(dtype=np.float32)[:steps]
         canonical, energy, phase, _, _ = remaker.transform(features)
         raw = embeddings.get(video_id)
-        if raw is None:
+        if zero_vision or raw is None:
             projected = np.zeros((steps, projection.shape[1]), dtype=np.float32)
             vision = np.zeros(steps, dtype=np.float32)
         else:
@@ -151,7 +151,7 @@ def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS):
             "truth": item.get("truth", []),
             "gate": float(item.get("gate", 0.0)),
             "has_positive": bool(item.get("has_positive", labels.max() > 0.5)),
-            "has_embed": raw is not None,
+            "has_embed": (raw is not None) and not zero_vision,
         }
     print(
         "Loaded %d HandyMechanics records in %.1f s"
@@ -520,7 +520,7 @@ def tune_decoder(records, video_ids, probabilities, labels_by_video,
     return best
 
 
-def train_handy(base_dir=".", seed=42, oof_out=None):
+def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
     import lightgbm as lgb
 
     os.chdir(base_dir) if base_dir not in (".", "") else None
@@ -533,7 +533,7 @@ def train_handy(base_dir=".", seed=42, oof_out=None):
         meta = json.load(handle)
     with np.load(weights_path, allow_pickle=False) as payload:
         arrays = {key: payload[key] for key in payload.files}
-    records = build_records(base_dir)
+    records = build_records(base_dir, zero_vision=zero_vision)
     video_ids = sorted(records.keys())
     persons = np.asarray([records[v]["person"] for v in video_ids])
     from sklearn.model_selection import GroupKFold

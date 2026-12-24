@@ -650,16 +650,24 @@ def fit_vision_models(train_ids, data, args, seed):
 
 
 def fit_tabular_bank(train_ids, data, pca, norm, engine, calibrator, seed,
-                     threads):
+                     threads, zero_vision=False):
     """Train the nine tabular engines and the Stage 0 gate."""
-    neural_train = neural_or_zeros(
-        train_ids,
-        data,
-        predict_vision(
-            [engine], train_ids, data, pca, norm=norm,
-            calibrators=[calibrator],
-        ),
-    )
+    if zero_vision:
+        neural_train = {
+            video_id: np.zeros(
+                len(data[video_id]["labels"]), dtype=np.float32
+            )
+            for video_id in train_ids
+        }
+    else:
+        neural_train = neural_or_zeros(
+            train_ids,
+            data,
+            predict_vision(
+                [engine], train_ids, data, pca, norm=norm,
+                calibrators=[calibrator],
+            ),
+        )
     rows_train, labels_train = stack_rows(train_ids, data, neural_train)
     bank = EngineBank(seed=seed, threads=threads)
     bank.fit(rows_train, labels_train)
@@ -672,16 +680,24 @@ def fit_tabular_bank(train_ids, data, pca, norm, engine, calibrator, seed,
 
 
 def predict_base_map(bank, engine, calibrator, pca, norm, gate, video_ids,
-                     data):
+                     data, zero_vision=False):
     """Base-engine predictions and gate probabilities for video_ids."""
-    neural = neural_or_zeros(
-        video_ids,
-        data,
-        predict_vision(
-            [engine], video_ids, data, pca, norm=norm,
-            calibrators=[calibrator],
-        ),
-    )
+    if zero_vision:
+        neural = {
+            video_id: np.zeros(
+                len(data[video_id]["labels"]), dtype=np.float32
+            )
+            for video_id in video_ids
+        }
+    else:
+        neural = neural_or_zeros(
+            video_ids,
+            data,
+            predict_vision(
+                [engine], video_ids, data, pca, norm=norm,
+                calibrators=[calibrator],
+            ),
+        )
     predictions = {}
     for video_id in video_ids:
         rows = stack_matrix(data[video_id]["tabular"], neural[video_id])
@@ -754,14 +770,16 @@ def nested_fold_meta(train_ids, valid_ids, data, args, seed, outer_preds):
         ipca, inorm, iengine, icalibrator = fit_vision_models(
             inner_train, data, args, seed + 100 + inner_fold
         )
+        zero_vision = bool(getattr(args, "zero_vision", False))
         ibank, igate = fit_tabular_bank(
             inner_train, data, ipca, inorm, iengine, icalibrator,
             seed + 100 + inner_fold, args.threads,
+            zero_vision=zero_vision,
         )
         inner_preds.update(
             predict_base_map(
                 ibank, iengine, icalibrator, ipca, inorm, igate,
-                inner_valid, data,
+                inner_valid, data, zero_vision=zero_vision,
             )
         )
         del ibank
@@ -859,14 +877,17 @@ def train(args):
             train_ids, data, args, args.seed + fold
         )
         print("  vision engine trained in %.1f s" % (time.time() - fold_started), flush=True)
+        zero_vision = bool(getattr(args, "zero_vision", False))
         bank, gate = fit_tabular_bank(
             train_ids, data, pca, norm, engine, calibrator,
             args.seed + fold, args.threads,
+            zero_vision=zero_vision,
         )
         for name, seconds in bank.train_seconds.items():
             engine_seconds.setdefault(name, []).append(seconds)
         valid_preds = predict_base_map(
-            bank, engine, calibrator, pca, norm, gate, valid_ids, data
+            bank, engine, calibrator, pca, norm, gate, valid_ids, data,
+            zero_vision=zero_vision,
         )
         for video_id in valid_ids:
             oof[video_id] = valid_preds[video_id]
@@ -1074,6 +1095,7 @@ def train(args):
             os.path.dirname(os.path.abspath(args.model_out)),
             seed=args.seed,
             oof_out=args.handy_oof_out,
+            zero_vision=bool(getattr(args, "zero_vision", False)),
         )
     return bundle
 
@@ -1198,6 +1220,12 @@ def parse_args(argv=None):
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--handy-oof-out", default=None)
+    parser.add_argument(
+        "--zero-vision",
+        action="store_true",
+        help="Train tabular and Handy features with zero embeddings to match "
+        "the 512-d CLIP hidden test path",
+    )
     parser.add_argument(
         "--refresh-meta",
         action="store_true",
