@@ -520,7 +520,7 @@ def tune_decoder(records, video_ids, probabilities, labels_by_video,
     return best
 
 
-def train_handy(base_dir=".", seed=42):
+def train_handy(base_dir=".", seed=42, oof_out=None):
     import lightgbm as lgb
 
     os.chdir(base_dir) if base_dir not in (".", "") else None
@@ -713,10 +713,30 @@ def train_handy(base_dir=".", seed=42):
         np.concatenate(label_parts, axis=0),
     )
     calibrated = {}
+    calibrated_vision = {}
     for video_id in video_ids:
         calibrated[video_id] = calibrator.transform(
             oof_probability_no_vision[video_id]
         )
+        calibrated_vision[video_id] = calibrator.transform(
+            oof_probability[video_id]
+        )
+    if oof_out:
+        with open(oof_out, "wb") as handle:
+            pickle.dump(
+                {
+                    "ids": list(video_ids),
+                    "probability": calibrated,
+                    "probability_no_vision": calibrated,
+                    "probability_vision": calibrated_vision,
+                    "raw_no_vision": oof_probability_no_vision,
+                    "raw_vision": oof_probability,
+                    "calibrator": calibrator.state_dict(),
+                },
+                handle,
+                protocol=4,
+            )
+        print("Saved HandyMechanics OOF curves to %s" % oof_out, flush=True)
     calibration_state = calibrator.state_dict()
     calibrator_meta = {
         "method": calibration_state["method"],

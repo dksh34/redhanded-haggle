@@ -1070,7 +1070,11 @@ def train(args):
             % (export_info["bytes"] / (1024.0 * 1024.0)),
             flush=True,
         )
-        train_handy(os.path.dirname(os.path.abspath(args.model_out)), seed=args.seed)
+        train_handy(
+            os.path.dirname(os.path.abspath(args.model_out)),
+            seed=args.seed,
+            oof_out=args.handy_oof_out,
+        )
     return bundle
 
 
@@ -1193,6 +1197,7 @@ def parse_args(argv=None):
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--handy-oof-out", default=None)
     parser.add_argument(
         "--refresh-meta",
         action="store_true",

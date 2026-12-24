@@ -13,6 +13,7 @@ temporal segmentation predictor.
 import argparse
 import json
 import os
+import pickle
 
 import numpy as np
 import pandas as pd
@@ -262,14 +263,14 @@ def _category_lgbm_params(seed, max_trees):
         "objective": "multiclass",
         "num_class": 3,
         "n_estimators": int(max_trees),
-        "learning_rate": 0.04,
-        "num_leaves": 31,
-        "min_child_samples": 15,
+        "learning_rate": 0.03,
+        "num_leaves": 15,
+        "min_child_samples": 60,
         "subsample": 0.9,
         "subsample_freq": 1,
-        "colsample_bytree": 0.6,
-        "class_weight": "balanced",
-        "reg_lambda": 5.0,
+        "colsample_bytree": 0.5,
+        "class_weight": {0: 1.0, 1: 1.3, 2: 2.0},
+        "reg_lambda": 10.0,
         "random_state": int(seed),
         "n_jobs": 8,
         "verbosity": -1,
@@ -428,12 +429,13 @@ def parse_args(argv=None):
     parser.add_argument("--model-out", default="category_model.txt")
     parser.add_argument("--meta-out", default="category_meta.json")
     parser.add_argument("--reference-out", default="reference_videos.csv")
+    parser.add_argument("--oof-out", default=None)
     parser.add_argument("--references-per-category", type=int, default=10)
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--target-low", type=float, default=0.90)
     parser.add_argument("--target-high", type=float, default=0.94)
-    parser.add_argument("--max-trees", type=int, default=1200)
+    parser.add_argument("--max-trees", type=int, default=1500)
     parser.add_argument(
         "--train-only",
         action="store_true",
@@ -481,16 +483,20 @@ def main(argv=None):
     )
     if args.train_only:
         return
+    reference_ids = set(reference_table["id"].astype(str))
+    train_table = extracted[
+        ~extracted["id"].astype(str).isin(reference_ids)
+    ].reset_index(drop=True)
     features, video_ids = video_feature_matrix(
-        args.cache, extracted["id"].astype(str).tolist()
+        args.cache, train_table["id"].astype(str).tolist()
     )
-    lookup = extracted.set_index("id")["category"].to_dict()
+    lookup = train_table.set_index("id")["category"].to_dict()
     labels = np.asarray(
         [CATEGORY_TO_INDEX[lookup[video_id]] for video_id in video_ids],
         dtype=np.int32,
     )
     groups = (
-        extracted.set_index("id")
+        train_table.set_index("id")
         .loc[video_ids, "person"]
         .astype(str)
         .tolist()
@@ -505,6 +511,73 @@ def main(argv=None):
         target_high=args.target_high,
         max_trees=args.max_trees,
     )
+    reference_metrics = None
+    reference_features, reference_feature_ids = video_feature_matrix(
+        args.cache, reference_table["id"].astype(str).tolist()
+    )
+    if reference_feature_ids:
+        reference_lookup = reference_table.set_index("id")["category"].to_dict()
+        reference_labels = np.asarray(
+            [
+                CATEGORY_TO_INDEX[reference_lookup[video_id]]
+                for video_id in reference_feature_ids
+            ],
+            dtype=np.int32,
+        )
+        reference_probability = np.mean(
+            [
+                model.predict_proba(
+                    reference_features, num_iteration=result["chosen_iteration"]
+                )
+                for model in result["models"]
+            ],
+            axis=0,
+        )
+        reference_metrics = category_metrics(
+            reference_labels, reference_probability
+        )
+        reference_predictions = pd.DataFrame(
+            {
+                "id": reference_feature_ids,
+                "category": [
+                    CATEGORIES[index] for index in reference_labels
+                ],
+                "predicted": [
+                    CATEGORIES[index]
+                    for index in reference_probability.argmax(axis=1)
+                ],
+                "p_good": reference_probability[:, 0],
+                "p_good_half_bad": reference_probability[:, 1],
+                "p_bad": reference_probability[:, 2],
+            }
+        )
+        reference_predictions.to_csv(
+            os.path.splitext(args.reference_out)[0] + "_predictions.csv",
+            index=False,
+        )
+        print(
+            "Reference videos: accuracy %.4f | macro F1 %.4f"
+            % (
+                reference_metrics["accuracy"],
+                reference_metrics["macro_f1"],
+            ),
+            flush=True,
+        )
+    if args.oof_out:
+        with open(args.oof_out, "wb") as handle:
+            pickle.dump(
+                {
+                    "ids": list(video_ids),
+                    "probability": np.asarray(
+                        result["oof_probability"], dtype=np.float32
+                    ),
+                    "labels": labels,
+                    "groups": groups,
+                },
+                handle,
+                protocol=4,
+            )
+        print("Saved category OOF probabilities to %s" % args.oof_out, flush=True)
     model_root, model_ext = os.path.splitext(args.model_out)
     model_files = []
     for index, model in enumerate(result["models"]):
@@ -533,6 +606,7 @@ def main(argv=None):
         "train": result["train"],
         "train_accuracy": result["train_accuracy"],
         "train_macro_f1": result["train_macro_f1"],
+        "reference": reference_metrics,
         "model_file": model_files[0],
         "model_files": model_files,
     }
