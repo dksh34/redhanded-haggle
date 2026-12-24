@@ -263,13 +263,13 @@ def _category_lgbm_params(seed, max_trees):
         "objective": "multiclass",
         "num_class": 3,
         "n_estimators": int(max_trees),
-        "learning_rate": 0.03,
+        "learning_rate": 0.04,
         "num_leaves": 15,
-        "min_child_samples": 60,
+        "min_child_samples": 40,
         "subsample": 0.9,
         "subsample_freq": 1,
         "colsample_bytree": 0.5,
-        "class_weight": {0: 1.0, 1: 1.3, 2: 2.0},
+        "class_weight": "balanced",
         "reg_lambda": 10.0,
         "random_state": int(seed),
         "n_jobs": 8,
@@ -311,6 +311,25 @@ def category_metrics(labels, probabilities):
     }
 
 
+def fit_good_calibrator(labels, probabilities):
+    """Platt-calibrate the good-vs-rest probability for gating."""
+    from sklearn.linear_model import LogisticRegression
+
+    good = (np.asarray(labels) == 0).astype(np.int32)
+    probability = np.clip(
+        np.asarray(probabilities, dtype=np.float64)[:, 0],
+        1e-5,
+        1.0 - 1e-5,
+    )
+    logit = np.log(probability / (1.0 - probability)).reshape(-1, 1)
+    model = LogisticRegression(C=1.0, max_iter=500, solver="lbfgs")
+    model.fit(logit, good)
+    return {
+        "slope": float(model.coef_[0, 0]),
+        "intercept": float(model.intercept_[0]),
+    }
+
+
 def train_category_model(
     features,
     labels,
@@ -319,10 +338,10 @@ def train_category_model(
     seed=42,
     target_low=0.90,
     target_high=0.94,
-    max_trees=2000,
+    max_trees=1000,
     seeds=(42, 1, 2),
 ):
-    """Train a 3-class model with person-grouped CV and seed averaging."""
+    """Train a 3-class model with person-grouped CV and macro-F1 selection."""
     import lightgbm as lgb
     from sklearn.model_selection import GroupKFold
 
@@ -332,36 +351,32 @@ def train_category_model(
     splitter = GroupKFold(n_splits=int(folds))
     splits = list(splitter.split(x, y, group_values))
     seeds = tuple(int(value) for value in seeds)
-    oof_probability = np.zeros((len(y), 3), dtype=np.float64)
-    fold_iterations = []
+    fold_models = []
     for seed_index, current_seed in enumerate(seeds):
         for fold_index, (train_index, valid_index) in enumerate(splits):
             model = lgb.LGBMClassifier(
                 **_category_lgbm_params(current_seed, max_trees)
             )
-            model.fit(
-                x[train_index],
-                y[train_index],
-                eval_set=[(x[valid_index], y[valid_index])],
-                eval_metric="multi_logloss",
-                callbacks=[
-                    lgb.early_stopping(120, verbose=False),
-                    lgb.log_evaluation(0),
-                ],
-            )
-            best = int(model.best_iteration_ or max_trees)
-            fold_iterations.append(best)
-            probability = model.predict_proba(
-                x[valid_index], num_iteration=best
-            )
-            oof_probability[valid_index] += probability / float(len(seeds))
+            model.fit(x[train_index], y[train_index])
+            fold_models.append((model, valid_index))
             print(
-                "  category seed %d fold %d: iteration %d"
-                % (seed_index + 1, fold_index + 1, best),
+                "  category seed %d fold %d trained"
+                % (seed_index + 1, fold_index + 1),
                 flush=True,
             )
-    metrics = category_metrics(y, oof_probability)
-    chosen_iteration = max(150, int(round(np.mean(fold_iterations) * 1.1)))
+    best = None
+    for iteration in range(100, max_trees + 1, 50):
+        oof = np.zeros((len(y), 3), dtype=np.float64)
+        for model, valid_index in fold_models:
+            oof[valid_index] += model.predict_proba(
+                x[valid_index], num_iteration=iteration
+            ) / float(len(seeds))
+        metrics = category_metrics(y, oof)
+        key = (metrics["macro_f1"], metrics["accuracy"], -metrics["logloss"])
+        if best is None or key > best[0]:
+            best = (key, int(iteration), metrics, oof)
+    _, chosen_iteration, metrics, oof_probability = best
+    good_calibrator = fit_good_calibrator(y, oof_probability)
     final_models = []
     for current_seed in seeds:
         final_model = lgb.LGBMClassifier(
@@ -398,9 +413,10 @@ def train_category_model(
     return {
         "models": final_models,
         "seeds": list(seeds),
-        "best_iteration": int(round(np.mean(fold_iterations))),
+        "best_iteration": int(chosen_iteration),
         "chosen_iteration": int(chosen_iteration),
-        "fold_iterations": [int(value) for value in fold_iterations],
+        "fold_iterations": [int(chosen_iteration) for _ in fold_models],
+        "good_calibrator": good_calibrator,
         "cv": metrics,
         "cv_accuracy": metrics["accuracy"],
         "cv_macro_f1": metrics["macro_f1"],
@@ -431,6 +447,9 @@ def parse_args(argv=None):
     parser.add_argument("--reference-out", default="reference_videos.csv")
     parser.add_argument("--oof-out", default=None)
     parser.add_argument("--references-per-category", type=int, default=10)
+    parser.add_argument("--merge-gamma", type=float, default=1.0)
+    parser.add_argument("--merge-floor", type=float, default=0.0)
+    parser.add_argument("--disable-merge", action="store_true")
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--target-low", type=float, default=0.90)
@@ -607,6 +626,12 @@ def main(argv=None):
         "train_accuracy": result["train_accuracy"],
         "train_macro_f1": result["train_macro_f1"],
         "reference": reference_metrics,
+        "good_calibrator": result["good_calibrator"],
+        "merge": {
+            "enabled": not bool(args.disable_merge),
+            "gamma": float(args.merge_gamma),
+            "floor": float(args.merge_floor),
+        },
         "model_file": model_files[0],
         "model_files": model_files,
     }
