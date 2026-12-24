@@ -117,12 +117,24 @@ To categorize the training videos and train the video-level category model:
 python categorize_videos.py --metadata train.json --cache features_cache.pkl
 ```
 
-It writes `video_categories.csv`, `category_model.txt`, and
-`category_meta.json`. Categories: `good` (no slacking segment),
-`good_half_bad` (some slacking, at most 50% of the duration), and `bad`
-(slacking over 50% of the duration). The merged soft gate was removed from
-`predict.py` after it lowered the hidden F1 score, so the saved temporal
-predictor does not use the category model at inference.
+It writes `video_categories.csv`, `category_model_s0.txt`,
+`category_model_s1.txt`, `category_model_s2.txt`, and `category_meta.json`.
+Categories: `good` (no slacking segment), `good_half_bad` (some slacking, at
+most 50% of the duration), and `bad` (slacking over 50% of the duration).
+Thirty reference videos (10 per category) are held out from category training;
+`reference_videos.csv` lists them and `reference_videos_predictions.csv`
+stores their predictions.
+
+At inference, `predict.py` loads the three seeded LightGBM boosters and applies
+the calibrated `p_good` soft gate before decoding:
+
+```
+scale = 0.30 + 0.70 * (1 - p_good)^1.5
+curve = curve * scale
+```
+
+The gate settings live in `category_meta.json` under `merge`. The category
+model is skipped when its files or frame features are missing.
 
 ## Test inference
 
@@ -150,8 +162,9 @@ the current directory, then:
      frames probability curve; if training vectors are absent or widths differ,
      the CLIP branch is skipped automatically,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
-   calibration, and runs simple threshold decoding (3 s smoothing,
-   threshold 0.10, minimum run 2 s),
+   calibration, applies the calibrated category soft gate, and runs simple
+   threshold decoding (3 s smoothing, threshold 0.10, minimum run 3 s for the
+   frames-only path),
 4. writes `predictions.csv` next to `predict.py` with exactly the columns
    `id,start,end` (one row per predicted segment; videos with no segment have
    no row):
@@ -177,12 +190,15 @@ python predict.py --video path/to/clip.mp4 --duration 45
 | 10-engine meta-amplifier | 1,452 | 0.5003 |
 | 10-engine ensemble on larger harder negative prior | 3,000 | 0.4511 |
 | HandyMechanics 20 sub-engines (honest OOF, no in-sample meta leak) | 2,915 | 0.4369 |
+| Full-data aligned retrain + calibrated category gate (local OOF estimate) | 6,009 | 0.4654 |
 
 The video sets and negative priors changed between runs, so rows are not
 directly comparable. The HandyMechanics row uses 5-fold person-grouped OOF
 predictions from the cached base ensemble, trains each fold meta model on a
 held-out half of its training split, and evaluates the deployed simple
-threshold decoder on a separate person-grouped report split.
+threshold decoder on a separate person-grouped report split. The last row is a
+local estimate from person-grouped OOF curves: baseline 0.4240, gated 0.4654
+(tune 0.4694, report 0.4282). It is not the hidden score.
 
 See `EXPERIMENTS.md` for the local validation log of CLIP, feature, hard-negative,
 PCA, temporal-context, decoder, and video-category experiments, and for the
