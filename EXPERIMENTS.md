@@ -197,3 +197,15 @@ An integration test (`test_predict_full_pipeline_with_clip_and_category`) now
 runs the complete offline path on a temporary fixture with frames, 512-d test
 and train embeddings, CLIP training, category merge, HandyMechanics, and the
 prediction CSV schema.
+
+After the CLIP blend weight was raised, the category gate floor was rechecked on
+the same full-path simulation. With the calibrated CLIP curve mixed in, a
+higher floor keeps more of the CLIP-supported positives:
+
+| Gate (gamma 1.50) | All F1 | Tune F1 | Report F1 |
+|---|---:|---:|---:|
+| Floor 0.30 | 0.4720 | 0.4766 | 0.4285 |
+| Floor 0.40 (kept) | 0.4771 | 0.4820 | 0.4305 |
+| Floor 0.50 | 0.4744 | 0.4789 | 0.4323 |
+
+The deployed `category_meta.json` merge floor is now 0.40.
