@@ -206,3 +206,87 @@ def test_video_category_rules():
     assert category == "bad"
     assert slack_seconds == 100.0
     assert fraction == 1.0
+
+
+def test_predict_full_pipeline_with_clip_and_category():
+    import json
+    import tempfile
+
+    import cv2
+
+    import predict
+
+    rng = np.random.RandomState(7)
+    with tempfile.TemporaryDirectory() as root:
+        test_dir = os.path.join(root, "test")
+        train_dir = os.path.join(root, "train")
+        os.makedirs(train_dir)
+        os.makedirs(os.path.join(test_dir, "frames", "v1"))
+        os.makedirs(os.path.join(test_dir, "frames", "v2"))
+        for video_id, steps in (("v1", 10), ("v2", 8)):
+            for index in range(steps):
+                image = rng.randint(0, 255, (160, 160, 3), dtype=np.uint8)
+                cv2.imwrite(
+                    os.path.join(
+                        test_dir, "frames", video_id, "%05d.jpg" % index
+                    ),
+                    image,
+                )
+        with open(os.path.join(test_dir, "videos.csv"), "w") as handle:
+            handle.write("id,duration\nv1,10\nv2,8\n")
+        test_embeddings = {}
+        for video_id, steps in (("v1", 10), ("v2", 8)):
+            test_embeddings[video_id] = rng.randn(steps, 512).astype(np.float32)
+        np.savez(
+            os.path.join(test_dir, "embeddings.npz"), **test_embeddings
+        )
+        train_embeddings = {}
+        rows = []
+        for index in range(20):
+            video_id = "t%02d" % index
+            steps = int(rng.randint(8, 18))
+            values = rng.randn(steps, 512).astype(np.float32)
+            if index % 3 == 0:
+                start = steps // 3
+                end = min(steps, start + 4)
+                values[start:end, :8] += 3.0
+                segments = [[float(start), float(end)]]
+            else:
+                segments = []
+            train_embeddings[video_id] = values
+            rows.append(
+                {
+                    "id": video_id,
+                    "person": "p%d" % (index % 10),
+                    "duration": float(steps),
+                    "segments": segments,
+                    "filename": video_id + ".mp4",
+                }
+            )
+        np.savez(
+            os.path.join(train_dir, "embeddings.npz"), **train_embeddings
+        )
+        with open(os.path.join(train_dir, "train.json"), "w") as handle:
+            json.dump(rows, handle)
+        predict._CLIP_MODEL = None
+        predict._CLIP_CHECKED = False
+        predict._CATEGORY_MODEL = None
+        predict._CATEGORY_META = None
+        predict._CATEGORY_CHECKED = False
+        output_path = os.path.join(root, "predictions.csv")
+        rows = predict.main(
+            [
+                "--test-dir",
+                test_dir,
+                "--train-dir",
+                train_dir,
+                "--output",
+                output_path,
+            ]
+        )
+        assert len(rows) == 2
+        assert predict._CLIP_MODEL is not None
+        assert predict._CLIP_MODEL["alpha"] >= predict._CLIP_ALPHA_MIN
+        with open(output_path, "r") as handle:
+            header = handle.readline().strip()
+        assert header == "id,start,end"
