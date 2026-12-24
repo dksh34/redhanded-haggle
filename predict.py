@@ -35,6 +35,7 @@ from extract_features import (  # noqa: E402
     video_features,
 )
 from handy_mechanics.decoding import (  # noqa: E402
+    ProbabilityCalibrator,
     decode_threshold,
     moving_average_smooth,
 )
@@ -53,7 +54,9 @@ _EMBED_KEYS = None
 _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
-_CLIP_ALPHA_DEFAULT = 0.10
+_CLIP_ALPHA_DEFAULT = 0.35
+_CLIP_ALPHA_MIN = 0.32
+_CLIP_ALPHA_MAX = 0.48
 _CATEGORY_MODEL = None
 _CATEGORY_META = None
 _CATEGORY_CHECKED = False
@@ -593,10 +596,13 @@ def _train_clip_model(train_dir):
     if holdout_bundle is None:
         return None
     alpha = _CLIP_ALPHA_DEFAULT
+    calibrator = None
     if valid_items:
         valid_curves = {}
         truth_by_id = {}
         durations = {}
+        calibration_curves = []
+        calibration_labels = []
         for item in valid_items:
             item_features = _clip_embedding_features(
                 item["embeddings"],
@@ -613,13 +619,32 @@ def _train_clip_model(train_dir):
             valid_curves[item["id"]] = curve
             truth_by_id[item["id"]] = item["segments"]
             durations[item["id"]] = item["duration"]
+            steps = min(int(curve.shape[0]), int(item["labels"].shape[0]))
+            if steps > 0:
+                calibration_curves.append(curve[:steps])
+                calibration_labels.append(item["labels"][:steps])
         validation_f1 = _clip_decode_f1(truth_by_id, valid_curves, durations)
         print(
             "CLIP model trained on %d videos; held-person F1 %.3f"
             % (len(train_items), validation_f1),
             file=sys.stderr,
         )
-        alpha = 0.08 + max(0.0, min(0.10, validation_f1 - 0.35)) * 0.6
+        alpha = _CLIP_ALPHA_MIN + max(
+            0.0,
+            min(
+                _CLIP_ALPHA_MAX - _CLIP_ALPHA_MIN,
+                (validation_f1 - 0.30) * 0.7,
+            ),
+        )
+        if calibration_curves:
+            flat_curves = np.concatenate(calibration_curves, axis=0)
+            flat_labels = np.concatenate(calibration_labels, axis=0).astype(
+                np.int32
+            )
+            if flat_labels.min() != flat_labels.max():
+                calibrator = ProbabilityCalibrator(seed=42).fit(
+                    flat_curves, flat_labels
+                )
     else:
         print(
             "CLIP model trained on %d videos" % len(train_items),
@@ -643,7 +668,8 @@ def _train_clip_model(train_dir):
         "pca": bundle["pca"],
         "components": bundle["components"],
         "dim": width,
-        "alpha": float(max(0.05, min(0.18, alpha))),
+        "alpha": float(max(_CLIP_ALPHA_MIN, min(_CLIP_ALPHA_MAX, alpha))),
+        "calibrator": calibrator,
     }
     return _CLIP_MODEL
 
@@ -1260,6 +1286,9 @@ def predict_record(record, test_dir=None):
                     axis=0,
                 ).astype(np.float32)
                 if probability.size > 0:
+                    clip_calibrator = clip_model.get("calibrator")
+                    if clip_calibrator is not None:
+                        clip_prob = clip_calibrator.transform(clip_prob)
                     clip_prob = _align_curve(clip_prob, probability.size)
                     clip_prob = moving_average_smooth(clip_prob, 3)
                     alpha = float(clip_model["alpha"])

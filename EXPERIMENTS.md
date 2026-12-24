@@ -167,3 +167,33 @@ seeded boosters and reads the merge setting from `category_meta.json`.
 |---|---:|
 | Saved temporal model (`fe092bc`) | 0.6862 |
 | Full-data aligned retrain + calibrated category gate v2 | not measured locally |
+
+### Full-path simulation and stronger CLIP blend
+
+The deployed hidden path uses 512-d CLIP vectors for the runtime CLIP branch,
+while the base 1024-d vision branch stays zeroed. To measure the whole path
+(base engines + HandyMechanics + CLIP + category gate + decoder), a 5-fold
+person-grouped CLIP simulation was run on the cached 1024-d frame embeddings
+(5,968 videos). The simulated CLIP curves are honest out-of-fold predictions
+from the same PCA/feature/LightGBM setup as `predict.py`.
+
+| Strategy (category gate gamma 1.50, floor 0.30) | All F1 | Tune F1 | Report F1 |
+|---|---:|---:|---:|
+| HandyMechanics only | 0.4654 | 0.4694 | 0.4282 |
+| HandyMechanics + CLIP blend alpha 0.10 (old range) | 0.4673 | 0.4715 | 0.4286 |
+| HandyMechanics + calibrated CLIP alpha 0.40 | 0.4723 | 0.4766 | 0.4319 |
+| Per-fold validation calibration and alpha mapping | 0.4720 | 0.4766 | 0.4285 |
+
+The old CLIP alpha range was 0.08-0.14. The full-path check showed the CLIP
+curve is useful at a larger weight, and a Platt/isotonic calibrator fitted on
+held-person validation curves aligns its scale better with the calibrated
+Handy curve. `predict.py` now fits that calibrator on the held-person
+validation split and maps the validation F1 to alpha in 0.32-0.48 (default
+0.35). The base meta-amplifier and binary category variants were also tested
+and rejected: the base meta gain was in-sample leakage, and binary good-vs-rest
+category models scored below the current 3-class calibrated `p_good`.
+
+An integration test (`test_predict_full_pipeline_with_clip_and_category`) now
+runs the complete offline path on a temporary fixture with frames, 512-d test
+and train embeddings, CLIP training, category merge, HandyMechanics, and the
+prediction CSV schema.
