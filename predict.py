@@ -1290,12 +1290,26 @@ def predict_record(record, test_dir=None):
                     if clip_calibrator is not None:
                         clip_prob = clip_calibrator.transform(clip_prob)
                     clip_prob = _align_curve(clip_prob, probability.size)
-                    clip_prob = moving_average_smooth(clip_prob, 3)
+                    clip_prob = moving_average_smooth(clip_prob, 5)
                     alpha = float(clip_model["alpha"])
-                    blended = (
-                        (1.0 - alpha) * probability + alpha * clip_prob
-                    ).astype(np.float32)
-                    probability = blended
+                    base_prob = np.clip(
+                        probability.astype(np.float64), 1e-5, 1.0 - 1e-5
+                    )
+                    clip_osd = np.clip(
+                        clip_prob.astype(np.float64), 1e-5, 1.0 - 1e-5
+                    )
+                    blended = 1.0 / (
+                        1.0
+                        + np.exp(
+                            -(
+                                (1.0 - alpha)
+                                * np.log(base_prob / (1.0 - base_prob))
+                                + alpha
+                                * np.log(clip_osd / (1.0 - clip_osd))
+                            )
+                        )
+                    )
+                    probability = blended.astype(np.float32)
                     clip_used = True
                     clip_alpha = alpha
                     clip_mean = float(np.mean(clip_prob))

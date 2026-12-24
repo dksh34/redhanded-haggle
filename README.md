@@ -158,8 +158,9 @@ the current directory, then:
      the provided training CLIP vectors. It uses only NumPy, scikit-learn PCA,
      and LightGBM (never torch). The 12-component PCA and three-seed LightGBM
      bundle are refitted on every training video after the held-person F1
-     estimate. Test CLIP vectors with the same width are blended into the
-     frames probability curve; if training vectors are absent or widths differ,
+     estimate. Test CLIP vectors with the same width are calibrated on
+     held-person validation curves and blended into the frames probability
+     curve in logit space; if training vectors are absent or widths differ,
      the CLIP branch is skipped automatically,
 3. runs the 10-engine base ensemble + HandyMechanics 5-fold pipeline +
    calibration, applies the calibrated category soft gate, and runs simple
