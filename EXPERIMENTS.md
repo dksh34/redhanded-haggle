@@ -209,3 +209,14 @@ higher floor keeps more of the CLIP-supported positives:
 | Floor 0.50 | 0.4744 | 0.4789 | 0.4323 |
 
 The deployed `category_meta.json` merge floor is now 0.40.
+
+### HandyMechanics meta capacity retrain
+
+The HandyMechanics fold meta boosters were retrained with 700 trees instead of
+350, keeping the same fold split, sub-engines, and calibration. Honest
+HandyMechanics CV changed from tune 0.4691 / report 0.4059 to tune 0.4744 /
+report 0.4161. On the full-path CLIP simulation (category floor 0.40, decoder
+threshold 0.10, minimum length 3), all-video F1 changed from 0.4771 to 0.4790
+and tune F1 from 0.4820 to 0.4843. The frames-only decoder settings stay at
+threshold 0.10, minimum length 3, smoothing 3. The five `handy_meta_fold*.txt`
+boosters, `redhanded_weights.npz`, and `redhanded_meta.json` were updated.
