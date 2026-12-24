@@ -173,6 +173,6 @@
   "merge": {
     "enabled": true,
     "gamma": 1.5,
-    "floor": 0.3
+    "floor": 0.4
   }
 }

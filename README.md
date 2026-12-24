@@ -129,7 +129,7 @@ At inference, `predict.py` loads the three seeded LightGBM boosters and applies
 the calibrated `p_good` soft gate before decoding:
 
 ```
-scale = 0.30 + 0.70 * (1 - p_good)^1.5
+scale = 0.40 + 0.60 * (1 - p_good)^1.5
 curve = curve * scale
 ```
 
