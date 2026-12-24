@@ -220,3 +220,18 @@ threshold 0.10, minimum length 3), all-video F1 changed from 0.4771 to 0.4790
 and tune F1 from 0.4820 to 0.4843. The frames-only decoder settings stay at
 threshold 0.10, minimum length 3, smoothing 3. The five `handy_meta_fold*.txt`
 boosters, `redhanded_weights.npz`, and `redhanded_meta.json` were updated.
+
+### Logit-space CLIP blend
+
+With the calibrated CLIP curve and 700-tree HandyMechanics meta, blending in
+probability space versus logit space was checked on the same 5-fold full-path
+simulation (category floor 0.40, decoder 0.10/3/3):
+
+| CLIP blend | All F1 | Tune F1 | Report F1 |
+|---|---:|---:|---:|
+| Linear, smooth 3 (old) | 0.4799 | 0.4853 | 0.4292 |
+| Logit, smooth 3 | 0.4818 | 0.4865 | 0.4378 |
+| Logit, smooth 5 (kept) | 0.4827 | 0.4874 | 0.4394 |
+
+`predict.py` now blends the calibrated Handy curve and calibrated CLIP curve
+in logit space with a 5-frame CLIP moving average.
