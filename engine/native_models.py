@@ -6,9 +6,21 @@ import numpy as np
 from extract_features import embedding_context, stack_matrix
 
 
-def _sigmoid(values):
+def sigmoid(values):
     values = np.asarray(values, dtype=np.float64)
     return 1.0 / (1.0 + np.exp(-np.clip(values, -30.0, 30.0)))
+
+
+def make_logistic_regression(alpha=1.0, **kwargs):
+    import inspect
+    from sklearn.linear_model import LogisticRegression
+
+    params = inspect.signature(LogisticRegression.__init__).parameters
+    if "alpha" in params:
+        kwargs["alpha"] = float(alpha)
+    else:
+        kwargs["C"] = 1.0 / float(alpha)
+    return LogisticRegression(**kwargs)
 
 
 def _gelu(values):
@@ -229,7 +241,7 @@ def _predict_histgb(rows, arrays, baseline, prefix):
             nodes[active] = nxt
             active = leaf[nodes] == 0
         total += value[nodes]
-    return _sigmoid(total).astype(np.float32)
+    return sigmoid(total).astype(np.float32)
 
 
 def _conv1d_np(values, weight, bias, dilation=1):
@@ -276,8 +288,8 @@ def _gru_np(values, weights, prefix, suffix="", reverse=False):
     indices = range(steps - 1, -1, -1) if reverse else range(steps)
     for index in indices:
         gates_h = h @ w_hh + b_hh
-        r = _sigmoid(gate_inputs[index, :hidden] + gates_h[:hidden])
-        z = _sigmoid(
+        r = sigmoid(gate_inputs[index, :hidden] + gates_h[:hidden])
+        z = sigmoid(
             gate_inputs[index, hidden:2 * hidden] + gates_h[hidden:2 * hidden]
         )
         n = np.tanh(
@@ -343,7 +355,7 @@ def _predict_restabnet(rows, weights, prefix="restabnet"):
         weights[prefix + "__stem__1__weight"],
         weights[prefix + "__stem__1__bias"],
     )
-    hidden = hidden * _sigmoid(hidden)
+    hidden = hidden * sigmoid(hidden)
     for index in range(2):
         block = "%s__blocks__%d__block__" % (prefix, index)
         residual = hidden
@@ -351,7 +363,7 @@ def _predict_restabnet(rows, weights, prefix="restabnet"):
             hidden, weights[block + "0__weight"], weights[block + "0__bias"]
         )
         x = x @ weights[block + "1__weight"].T + weights[block + "1__bias"]
-        x = x * _sigmoid(x)
+        x = x * sigmoid(x)
         x = x @ weights[block + "4__weight"].T + weights[block + "4__bias"]
         x = _layer_norm(
             x, weights[block + "5__weight"], weights[block + "5__bias"]
@@ -360,7 +372,7 @@ def _predict_restabnet(rows, weights, prefix="restabnet"):
     logits = hidden @ weights[prefix + "__head__weight"].T + weights[
         prefix + "__head__bias"
     ]
-    return _sigmoid(logits.reshape(-1)).astype(np.float32)
+    return sigmoid(logits.reshape(-1)).astype(np.float32)
 
 
 def _predict_linear(rows, weights, prefix="linear"):
@@ -368,7 +380,7 @@ def _predict_linear(rows, weights, prefix="linear"):
     logits = scaled @ weights[prefix + "__coef"].reshape(-1) + float(
         weights[prefix + "__intercept"].reshape(-1)[0]
     )
-    return _sigmoid(logits).astype(np.float32)
+    return sigmoid(logits).astype(np.float32)
 
 
 class BaseArtifacts:
@@ -487,7 +499,7 @@ class BaseArtifacts:
                 z = np.clip(logits.astype(np.float64) * slope + intercept, -30.0, 30.0)
                 probability = 1.0 / (1.0 + np.exp(-z))
             else:
-                probability = _sigmoid(logits)
+                probability = sigmoid(logits)
             total += probability.astype(np.float32)
         return (total / max(self.num_vision, 1)).astype(np.float32)
 
@@ -527,39 +539,6 @@ class BaseArtifacts:
                 probability = np.zeros(rows.shape[0], dtype=np.float32)
             columns.append(np.asarray(probability, dtype=np.float32))
         return np.stack(columns, axis=1).astype(np.float32)
-
-    def meta_probability(self, engines, vision):
-        from engine.ensemble10 import meta_matrix
-
-        engines = np.asarray(engines, dtype=np.float32)
-        steps = engines.shape[0]
-        if steps == 0:
-            return np.zeros(0, dtype=np.float32)
-        vision = np.asarray(vision, dtype=np.float32).reshape(-1)
-        offsets = np.asarray([0, steps], dtype=np.int64)
-        features = meta_matrix(
-            engines, vision, self.engine_weights, offsets, ranks=self.meta_ranks
-        )
-        boosted = np.asarray(self.boosters["meta"].predict(features), dtype=np.float64)
-        scaled = transform_scaler(
-            features, self.weights, prefix="meta_linear__scaler"
-        )
-        logits = scaled @ self.weights["meta_linear__coef"].reshape(-1) + float(
-            self.weights["meta_linear__intercept"].reshape(-1)[0]
-        )
-        linear = _sigmoid(logits)
-        mixed = self.meta_blend * linear + (1.0 - self.meta_blend) * boosted
-        return np.clip(mixed, 1e-6, 1.0 - 1e-6).astype(np.float32)
-
-    def predict_frame_probabilities(self, tabular, embeddings):
-        vision = self.vision_probabilities(tabular, embeddings)
-        engines = self.engine_probabilities(tabular, vision)
-        meta = self.meta_probability(engines, vision)
-        return {
-            "vision": vision,
-            "engines": engines,
-            "meta": meta,
-        }
 
 
 def load_base_artifacts(base_dir):

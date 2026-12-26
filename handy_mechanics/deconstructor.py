@@ -22,21 +22,6 @@ PHOTOMETRIC_COLS = [
     "motion_x_vibrant_ratio",
     "dark_minus_bright",
 ]
-KINEMATIC_COLS = [
-    "burstiness_10s",
-    "burstiness_30s",
-    "static_pause",
-    "burst_ratio_10_30",
-    "motion_roll3_mean",
-    "motion_roll7_mean",
-    "motion_roll5s_mean",
-    "motion_roll5s_std",
-    "motion_roll15s_mean",
-    "motion_roll15s_std",
-    "motion_roll30s_mean",
-    "motion_roll30s_std",
-]
-
 _FEATURE_INDEX = {name: index for index, name in enumerate(FEATURE_COLS)}
 _SPATIAL_IDX = [_FEATURE_INDEX[n] for n in SPATIAL_COLS if n in _FEATURE_INDEX]
 _PHOTO_IDX = [_FEATURE_INDEX[n] for n in PHOTOMETRIC_COLS if n in _FEATURE_INDEX]

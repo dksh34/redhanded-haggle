@@ -1,8 +1,6 @@
 import numpy as np
 
-
-def _sigmoid(values):
-    return 1.0 / (1.0 + np.exp(-np.clip(values, -30.0, 30.0)))
+from engine.native_models import sigmoid
 
 
 def _rms_norm(values, weight, eps=1e-6):
@@ -46,8 +44,8 @@ def _gru_forward(values, weights, suffix="", reverse=False):
     indices = range(steps - 1, -1, -1) if reverse else range(steps)
     for index in indices:
         gates_h = h @ w_hh + b_hh
-        r = _sigmoid(gate_inputs[index, :hidden] + gates_h[:hidden])
-        z = _sigmoid(
+        r = sigmoid(gate_inputs[index, :hidden] + gates_h[:hidden])
+        z = sigmoid(
             gate_inputs[index, hidden:2 * hidden] + gates_h[hidden:2 * hidden]
         )
         n = np.tanh(
@@ -90,7 +88,7 @@ def numpy_refiner_forward(weights, inputs, dilations=(1, 2, 4, 8)):
             weights[prefix + "value.bias"],
             dilation=dilation,
         )
-        gate = _sigmoid(
+        gate = sigmoid(
             _conv1d(
                 hidden,
                 weights[prefix + "gate.weight"],
@@ -120,4 +118,4 @@ def numpy_refiner_forward(weights, inputs, dilations=(1, 2, 4, 8)):
         pooled @ weights["gate_head.weight"].reshape(-1).astype(np.float32)
         + float(weights["gate_head.bias"].reshape(-1)[0])
     )
-    return _sigmoid(frame_logits).astype(np.float32), float(_sigmoid(gate_logit))
+    return sigmoid(frame_logits).astype(np.float32), float(sigmoid(gate_logit))

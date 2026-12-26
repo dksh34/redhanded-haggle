@@ -107,13 +107,6 @@ class TemplateMatcher:
         self.labels = []
         self.projection = embed_projection()
 
-    def template_size_bytes(self):
-        total = 0
-        for template in self.templates:
-            total += template["canonical"].nbytes
-            total += template["proj_embed"].nbytes
-        return int(total)
-
     def select_gold_ids(self, video_ids, records, n_work=5, n_slack=5):
         work_candidates = []
         slack_candidates = []
@@ -130,7 +123,6 @@ class TemplateMatcher:
             summary = self._video_signature(record)
             work = (1.0 - positive_share) - 0.15 * mean_prob
             slack = positive_share + 0.15 * mean_prob
-            entry = (work if positive_share < 0.25 else -1e9, video_id, summary, positive_share)
             if positive_share < 0.25:
                 work_candidates.append((work, video_id, summary))
             if positive_share > 0.25 or labels.max() > 0.5:
@@ -218,30 +210,6 @@ class TemplateMatcher:
                     }
                 )
                 self.labels.append(int(label))
-        self.labels = np.asarray(self.labels, dtype=np.int32)
-        return self
-
-    def fit_from_records(self, records):
-
-        self.templates = []
-        self.labels = []
-        for record in records:
-            descriptor = build_descriptor(record)
-            windows = window_descriptor(descriptor, window=7, points=TEMPLATE_POINTS)
-            self.templates.append(
-                {
-                    "video_id": str(record.get("video_id", "")),
-                    "label": int(record.get("gold_label", 0)),
-                    "canonical": resample_matrix(
-                        record["canonical"], TEMPLATE_POINTS
-                    ).astype(np.float16),
-                    "proj_embed": resample_matrix(
-                        record["proj_embed"], TEMPLATE_POINTS
-                    ).astype(np.float16),
-                    "windows": windows.astype(np.float16),
-                }
-            )
-            self.labels.append(int(record.get("gold_label", 0)))
         self.labels = np.asarray(self.labels, dtype=np.int32)
         return self
 
