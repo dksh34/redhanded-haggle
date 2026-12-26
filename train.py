@@ -423,7 +423,7 @@ def predict_vision(
                             torch.zeros(steps),
                         )
                     )
-                embed, scalars, temporal, labels, mask = collate(batch)
+                embed, scalars, temporal, _, mask = collate(batch)
                 logits = engine(embed, scalars, temporal, mask=mask)
                 raw_logits = logits.numpy()
                 if calibrators is not None:

@@ -95,5 +95,4 @@ def soft_temporal_dice(logits, targets, mask=None, smooth=1.0):
     return 1.0 - dice
 
 
-def parameter_count(model):
-    return sum(parameter.numel() for parameter in model.parameters())
+from engine.screen_net import parameter_count

@@ -188,7 +188,7 @@ def train_refiner(video_ids, records, seed=42):
     optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
     rng = np.random.RandomState(seed)
     model.train()
-    for epoch in range(REFINER_EPOCHS):
+    for _ in range(REFINER_EPOCHS):
         if len(video_ids) > REFINER_VIDEOS_PER_EPOCH:
             picked = rng.choice(
                 len(video_ids), REFINER_VIDEOS_PER_EPOCH, replace=False
