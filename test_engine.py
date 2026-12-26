@@ -314,7 +314,7 @@ def test_logistic_regression_sklearn_compat():
             self.coef_ = np.array([[1.0]])
             self.intercept_ = np.array([0.0])
 
-        def fit(self, X, y):
+        def fit(self, *_args):
             return self
 
     sklearn.linear_model.LogisticRegression = LegacyLogisticRegression

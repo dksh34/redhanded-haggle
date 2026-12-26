@@ -377,7 +377,7 @@ class RefinementPipeline:
         probability = stacked.mean(axis=0).astype(np.float32)
         return self.calibrator.transform(probability)
 
-    def predict(self, record, gate_probability=None):
+    def predict(self, record):
         duration = float(record.get("duration", 0.0))
         if duration <= 0 and len(record.get("features", [])) > 0:
             duration = float(len(record["features"]))

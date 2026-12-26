@@ -312,8 +312,8 @@ def fit_vision_calibrator(engine, video_ids, data, pca, norm, max_videos=300, se
                     torch.zeros(steps),
                 )
             ]
-            embed_t, scalars_t, temporal_t, _, mask_t = collate(batch)
-            output = engine(embed_t, scalars_t, temporal_t, mask=mask_t)
+            embed_t, scalars_t, temporal_t, _, _ = collate(batch)
+            output = engine(embed_t, scalars_t, temporal_t)
             logits.append(output[0, :steps].numpy().astype(np.float32))
             labels.append(video["labels"][:steps])
     if not logits:
@@ -365,7 +365,7 @@ def train_vision(train_ids, data, pca, epochs=12, seed=42, norm=None):
         )
         for embed, scalars, temporal, labels, mask in loader:
             optimizer.zero_grad()
-            logits = engine(embed, scalars, temporal, mask=mask)
+            logits = engine(embed, scalars, temporal)
             loss = focal_loss(logits, labels, mask=mask) + soft_temporal_dice(
                 logits, labels, mask=mask
             )
@@ -423,8 +423,8 @@ def predict_vision(
                             torch.zeros(steps),
                         )
                     )
-                embed, scalars, temporal, _, mask = collate(batch)
-                logits = engine(embed, scalars, temporal, mask=mask)
+                embed, scalars, temporal, _, _ = collate(batch)
+                logits = engine(embed, scalars, temporal)
                 raw_logits = logits.numpy()
                 if calibrators is not None:
                     calibrator = calibrators[engines.index(engine)] if engine in engines else None

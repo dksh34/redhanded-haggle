@@ -1265,9 +1265,7 @@ def predict_record(record, test_dir=None):
         "duration": effective_duration,
         "has_embed": bool(has_embed),
     }
-    segments, probability = handy.predict(
-        record_data, gate_probability=gate_probability
-    )
+    segments, probability = handy.predict(record_data)
     prefix = "" if has_embed else "_no_vision"
     use_threshold = float(
         handy.handy.get(

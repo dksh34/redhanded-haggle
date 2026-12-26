@@ -25,7 +25,7 @@ class VisionSequenceEngine(nn.Module):
         self.norm = nn.LayerNorm(hidden)
         self.head = nn.Linear(hidden, 1)
 
-    def forward(self, embeddings, scalars, temporal, mask=None):
+    def forward(self, embeddings, scalars, temporal):
         features = torch.cat([embeddings, scalars, temporal], dim=-1)
         sequence = features.transpose(1, 2)
         sequence = self.input_projection(sequence)

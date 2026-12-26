@@ -323,9 +323,6 @@ def train_category_model(
     labels,
     groups,
     folds=5,
-    seed=42,
-    target_low=0.90,
-    target_high=0.94,
     max_trees=1000,
     seeds=(42, 1, 2),
 ):
@@ -513,9 +510,6 @@ def main(argv=None):
         labels,
         groups,
         folds=args.folds,
-        seed=args.seed,
-        target_low=args.target_low,
-        target_high=args.target_high,
         max_trees=args.max_trees,
     )
     reference_metrics = None
