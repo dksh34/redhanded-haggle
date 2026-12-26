@@ -672,7 +672,7 @@ def build_features_cache(
             for record, worker_index in zip(pending, cycle(range(workers)))
         }
         for future in as_completed(futures):
-            frame_df, thumbs, video_embeddings, error = future.result()
+            frame_df, _, video_embeddings, error = future.result()
             completed += 1
             if completed <= 5 or completed % 10 == 0:
                 print(

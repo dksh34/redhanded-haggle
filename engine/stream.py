@@ -198,7 +198,6 @@ def stream_1fps(
 ):
 
     width = int(size[0])
-    height = int(size[1])
     payload = fetch_bytes(
         source, session=session, timeout=timeout, cache_path=cache_path
     )

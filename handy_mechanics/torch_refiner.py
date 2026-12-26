@@ -99,9 +99,6 @@ class ExactF1SurrogateLoss(nn.Module):
         if mask is None:
             mask = torch.ones_like(labels)
         probability = torch.sigmoid(logits)
-        bce = F.binary_cross_entropy_with_logits(
-            logits, labels, reduction="none"
-        )
         p_t = probability
         focal = (
             torch.clamp(
@@ -139,10 +136,6 @@ class ExactF1SurrogateLoss(nn.Module):
             )
             loss = loss + 0.5 * gate_loss
         return loss
-
-
-def parameter_count(model):
-    return int(sum(p.numel() for p in model.parameters() if p.requires_grad))
 
 
 def refiner_state_dict(model):
