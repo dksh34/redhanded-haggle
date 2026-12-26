@@ -54,9 +54,9 @@ _EMBED_KEYS = None
 _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
-_CLIP_ALPHA_DEFAULT = 0.45
-_CLIP_ALPHA_MIN = 0.38
-_CLIP_ALPHA_MAX = 0.52
+_CLIP_ALPHA_DEFAULT = 0.35
+_CLIP_ALPHA_MIN = 0.32
+_CLIP_ALPHA_MAX = 0.48
 _CATEGORY_MODEL = None
 _CATEGORY_META = None
 _CATEGORY_CHECKED = False
@@ -1301,35 +1301,6 @@ def predict_record(record, test_dir=None):
             handy.handy.get("simple_smooth_window", 3),
         )
     )
-    category_used = False
-    category_good = 0.0
-    category_models, category_meta = _load_category_model()
-    merge = (category_meta or {}).get("merge") or {}
-    if (
-        category_models
-        and frame_df is not None
-        and probability.size > 0
-        and bool(merge.get("enabled", False))
-    ):
-        try:
-            good_probability = _category_good_probability(
-                frame_df, effective_duration
-            )
-            if good_probability is not None:
-                probability = apply_category_scale(
-                    probability,
-                    good_probability,
-                    gamma=float(merge.get("gamma", CATEGORY_GAMMA)),
-                    floor=float(merge.get("floor", CATEGORY_FLOOR)),
-                )
-                category_used = True
-                category_good = float(good_probability)
-        except Exception as exc:
-            print(
-                "WARNING: category merge skipped for %s (%s)"
-                % (record.get("video_id"), exc),
-                file=sys.stderr,
-            )
     clip_used = False
     clip_alpha = 0.0
     clip_mean = 0.0
@@ -1390,6 +1361,35 @@ def predict_record(record, test_dir=None):
         except Exception as exc:
             print(
                 "WARNING: CLIP blend skipped for %s (%s)"
+                % (record.get("video_id"), exc),
+                file=sys.stderr,
+            )
+    category_used = False
+    category_good = 0.0
+    category_models, category_meta = _load_category_model()
+    merge = (category_meta or {}).get("merge") or {}
+    if (
+        category_models
+        and frame_df is not None
+        and probability.size > 0
+        and bool(merge.get("enabled", False))
+    ):
+        try:
+            good_probability = _category_good_probability(
+                frame_df, effective_duration
+            )
+            if good_probability is not None:
+                probability = apply_category_scale(
+                    probability,
+                    good_probability,
+                    gamma=float(merge.get("gamma", CATEGORY_GAMMA)),
+                    floor=float(merge.get("floor", CATEGORY_FLOOR)),
+                )
+                category_used = True
+                category_good = float(good_probability)
+        except Exception as exc:
+            print(
+                "WARNING: category merge skipped for %s (%s)"
                 % (record.get("video_id"), exc),
                 file=sys.stderr,
             )
