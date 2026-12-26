@@ -290,3 +290,44 @@ def test_predict_full_pipeline_with_clip_and_category():
         with open(output_path, "r") as handle:
             header = handle.readline().strip()
         assert header == "id,start,end"
+
+
+def test_logistic_regression_sklearn_compat():
+    import sklearn.linear_model
+    from handy_mechanics.decoding import (
+        ProbabilityCalibrator,
+        make_logistic_regression,
+    )
+
+    # Current environment (sklearn >=1.10 or <1.10)
+    model = make_logistic_regression(alpha=2.0, max_iter=200, solver="lbfgs")
+    assert model is not None
+
+    # Simulate pre-1.10 sklearn where LogisticRegression only accepts C (no alpha)
+    original_cls = sklearn.linear_model.LogisticRegression
+
+    class LegacyLogisticRegression:
+        def __init__(self, *, C=1.0, max_iter=100, solver="lbfgs"):
+            self.C = C
+            self.max_iter = max_iter
+            self.solver = solver
+            self.coef_ = np.array([[1.0]])
+            self.intercept_ = np.array([0.0])
+
+        def fit(self, X, y):
+            return self
+
+    sklearn.linear_model.LogisticRegression = LegacyLogisticRegression
+    try:
+        legacy = make_logistic_regression(alpha=2.0, max_iter=500, solver="lbfgs")
+        assert isinstance(legacy, LegacyLogisticRegression)
+        assert abs(legacy.C - 0.5) < 1e-9
+
+        probs = np.linspace(0.05, 0.95, 40, dtype=np.float32)
+        labels = (probs > 0.5).astype(np.int32)
+        cal = ProbabilityCalibrator(seed=42).fit(probs, labels)
+        out = cal.transform(probs)
+        assert out.shape == probs.shape
+        assert np.all((out >= 0.0) & (out <= 1.0))
+    finally:
+        sklearn.linear_model.LogisticRegression = original_cls

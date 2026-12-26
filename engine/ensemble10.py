@@ -22,6 +22,18 @@ from sklearn.metrics import log_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import QuantileTransformer, RobustScaler
 
+
+def _make_logistic_regression(alpha=1.0, **kwargs):
+    """Build LogisticRegression compatible with sklearn <1.10 (C) and >=1.10 (alpha)."""
+    import inspect
+
+    params = inspect.signature(LogisticRegression.__init__).parameters
+    if "alpha" in params:
+        kwargs["alpha"] = float(alpha)
+    else:
+        kwargs["C"] = 1.0 / float(alpha)
+    return LogisticRegression(**kwargs)
+
 try:
     from xgboost import XGBClassifier
 
@@ -124,7 +136,7 @@ class CalibratedLinearEngine:
         best_c = self.c_values[0]
         best_loss = None
         for value in self.c_values:
-            candidate = LogisticRegression(
+            candidate = _make_logistic_regression(
                 alpha=1.0 / value,
                 class_weight="balanced",
                 max_iter=1000,
@@ -142,7 +154,7 @@ class CalibratedLinearEngine:
                 best_loss = loss
                 best_c = value
         self.best_c = float(best_c)
-        self.model = LogisticRegression(
+        self.model = _make_logistic_regression(
             alpha=1.0 / self.best_c,
             class_weight="balanced",
             max_iter=1000,
@@ -416,7 +428,7 @@ class MetaAmplifier:
                 ("scale", scaled_input_pipeline()),
                 (
                     "logistic",
-                    LogisticRegression(
+                    _make_logistic_regression(
                         alpha=1.4,
                         class_weight="balanced",
                         max_iter=1000,

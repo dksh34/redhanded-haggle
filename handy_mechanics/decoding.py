@@ -14,6 +14,19 @@ def _sigmoid(values):
     return 1.0 / (1.0 + np.exp(-np.clip(values, -30.0, 30.0)))
 
 
+def make_logistic_regression(alpha=1.0, **kwargs):
+    """Build LogisticRegression compatible with sklearn <1.10 (C) and >=1.10 (alpha)."""
+    import inspect
+    from sklearn.linear_model import LogisticRegression
+
+    params = inspect.signature(LogisticRegression.__init__).parameters
+    if "alpha" in params:
+        kwargs["alpha"] = float(alpha)
+    else:
+        kwargs["C"] = 1.0 / float(alpha)
+    return LogisticRegression(**kwargs)
+
+
 class ProbabilityCalibrator:
     """Out-of-fold temperature (Platt) / isotonic probability calibration."""
 
@@ -27,7 +40,6 @@ class ProbabilityCalibrator:
 
     def fit(self, probabilities, labels):
         from sklearn.isotonic import IsotonicRegression
-        from sklearn.linear_model import LogisticRegression
         from sklearn.metrics import log_loss
 
         probabilities = np.asarray(probabilities, dtype=np.float64).reshape(-1)
@@ -41,9 +53,11 @@ class ProbabilityCalibrator:
         valid_idx = order[cut:] if cut < probabilities.shape[0] else order[:cut]
         x_train = _logit(probabilities[train_idx]).reshape(-1, 1)
         y_train = labels[train_idx]
+        if y_train.min() == y_train.max():
+            return self
         x_valid = _logit(probabilities[valid_idx])
         y_valid = labels[valid_idx]
-        platt = LogisticRegression(alpha=1.0, max_iter=500, solver="lbfgs")
+        platt = make_logistic_regression(alpha=1.0, max_iter=500, solver="lbfgs")
         platt.fit(x_train, y_train)
         slope = float(platt.coef_[0, 0])
         intercept = float(platt.intercept_[0])

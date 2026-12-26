@@ -313,7 +313,7 @@ def category_metrics(labels, probabilities):
 
 def fit_good_calibrator(labels, probabilities):
     """Platt-calibrate the good-vs-rest probability for gating."""
-    from sklearn.linear_model import LogisticRegression
+    from handy_mechanics.decoding import make_logistic_regression
 
     good = (np.asarray(labels) == 0).astype(np.int32)
     probability = np.clip(
@@ -322,7 +322,7 @@ def fit_good_calibrator(labels, probabilities):
         1.0 - 1e-5,
     )
     logit = np.log(probability / (1.0 - probability)).reshape(-1, 1)
-    model = LogisticRegression(C=1.0, max_iter=500, solver="lbfgs")
+    model = make_logistic_regression(alpha=1.0, max_iter=500, solver="lbfgs")
     model.fit(logit, good)
     return {
         "slope": float(model.coef_[0, 0]),
