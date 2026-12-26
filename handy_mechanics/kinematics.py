@@ -79,9 +79,9 @@ class OOFWeightedConsensusEngine:
         logit = np.log(clipped / (1.0 - clipped)).reshape(-1, 1)
         target = labels[sample]
         if target.min() != target.max():
-            from sklearn.linear_model import LogisticRegression
+            from handy_mechanics.decoding import make_logistic_regression
 
-            model = LogisticRegression(alpha=1.0, max_iter=500, solver="lbfgs")
+            model = make_logistic_regression(alpha=1.0, max_iter=500, solver="lbfgs")
             model.fit(logit, target)
             self.vision_slope = float(model.coef_[0, 0])
             self.vision_intercept = float(model.intercept_[0])

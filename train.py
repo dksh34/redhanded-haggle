@@ -331,9 +331,9 @@ def fit_vision_calibrator(engine, video_ids, data, pca, norm, max_videos=300, se
     y = (np.concatenate(labels) > 0.5).astype(np.int32)
     if y.min() == y.max():
         return None
-    from sklearn.linear_model import LogisticRegression
+    from handy_mechanics.decoding import make_logistic_regression
 
-    model = LogisticRegression(alpha=1.0, max_iter=500, solver="lbfgs")
+    model = make_logistic_regression(alpha=1.0, max_iter=500, solver="lbfgs")
     model.fit(x, y)
     return (float(model.coef_[0, 0]), float(model.intercept_[0]))
 
