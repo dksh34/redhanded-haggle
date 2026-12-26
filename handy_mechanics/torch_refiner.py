@@ -11,8 +11,8 @@ class RMSNorm(nn.Module):
 
     def forward(self, inputs):
         variance = inputs.pow(2).mean(dim=-1, keepdim=True)
-        normalised = inputs * torch.rsqrt(variance + self.eps)
-        return normalised * self.weight
+        normalized = inputs * torch.rsqrt(variance + self.eps)
+        return normalized * self.weight
 
 
 class DilatedSwiGLUBlock(nn.Module):
@@ -158,21 +158,3 @@ def refiner_state_dict(model):
     for name, value in model.state_dict().items():
         state["weights"][name] = value.detach().cpu().numpy().astype("float32")
     return state
-
-
-def refiner_from_state(state, input_dim=None):
-    hidden = int(state.get("hidden", 80))
-    gru_hidden = int(state.get("gru_hidden", 40))
-    dilations = tuple(state.get("dilations", (1, 2, 4, 8)))
-    dim = int(state.get("input_dim", input_dim or 0))
-    model = DilatedSwiGLUTCNRefiner(
-        dim, hidden=hidden, gru_hidden=gru_hidden, dilations=dilations
-    )
-    weights = {}
-    for name, value in state["weights"].items():
-        weights[name] = torch.from_numpy(
-            __import__("numpy").asarray(value, dtype="float32")
-        )
-    model.load_state_dict(weights)
-    model.eval()
-    return model

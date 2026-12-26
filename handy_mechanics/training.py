@@ -7,31 +7,29 @@ import time
 import numpy as np
 import pandas as pd
 
-from engine.metrics import overlap
 from extract_features import FEATURE_COLS
 from handy_mechanics.decoding import (
     ProbabilityCalibrator,
-    decode_semi_markov,
     simple_score_grid,
 )
 from handy_mechanics.deconstructor import (
-    CanonicalWorkspaceRemaker,
-    StructuralTrackDecomposer,
+    TrackSplitter,
+    VideoNormalizer,
 )
 from handy_mechanics.gold_crossref import (
-    GoldStandardCrossReferencer,
+    TemplateMatcher,
     embed_projection,
 )
 from handy_mechanics.kinematics import (
+    TemporalDerivatives,
     VarianceDamper,
-    MultiHorizonDerivativeEngine,
-    OOFWeightedConsensusEngine,
-    WithinVideoRankCalibrator,
+    VideoRankScaler,
+    WeightedConsensus,
 )
-from handy_mechanics.manifold import NormalWorkManifold
+from handy_mechanics.manifold import PrototypeScorer
 from handy_mechanics.online_learner import (
     OnlineAutoLearner,
-    TestTimeSelfCalibrator,
+    TestTimeCalibrator,
 )
 from handy_mechanics.pipeline import (
     FEATURE_NAMES,
@@ -76,7 +74,7 @@ def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS, zero_vision=False):
     started = time.time()
     df, oof, embeddings = _load_caches(base_dir)
     projection = embed_projection()
-    remaker = CanonicalWorkspaceRemaker()
+    remaker = VideoNormalizer()
     groups = {
         str(video_id): frame.sort_values("second").reset_index(drop=True)
         for video_id, frame in df.groupby("video_id", sort=False)
@@ -260,15 +258,15 @@ def _runtime_components(
 ):
     components = object.__new__(FoldComponents)
     components.fold_index = int(fold_index)
-    components.deformer = StructuralTrackDecomposer()
-    components.remaker = CanonicalWorkspaceRemaker()
+    components.deformer = TrackSplitter()
+    components.remaker = VideoNormalizer()
     components.gold = gold
     components.consensus = consensus
     components.damper = VarianceDamper(lam=0.5)
-    components.rank_calibrator = WithinVideoRankCalibrator()
-    components.derivative = MultiHorizonDerivativeEngine()
+    components.rank_calibrator = VideoRankScaler()
+    components.derivative = TemporalDerivatives()
     components.manifold = manifold
-    components.ttc = TestTimeSelfCalibrator(alpha=0.12)
+    components.ttc = TestTimeCalibrator(alpha=0.12)
     components.refiner = refiner_model
     components.refiner_weights = {
         name: np.asarray(value, dtype=np.float32)
@@ -311,32 +309,6 @@ def _fit_online(records, video_ids, seed=42):
         learner.model.classes_ = np.asarray([0, 1])
         learner.fitted = True
     return learner
-
-
-def aggregate_f1(records, video_ids, probabilities, decoder_params, gate_threshold):
-    found = 0.0
-    actual_length = 0.0
-    predicted_length = 0.0
-    for video_id in video_ids:
-        record = records[video_id]
-        probability = probabilities[video_id]
-        truth = record["truth"]
-        segments = decode_semi_markov(
-            probability,
-            decoder_params,
-            float(record["duration"]),
-            gate_probability=float(record["gate"]),
-            gate_threshold=float(gate_threshold),
-            smooth=True,
-            snap=True,
-        )
-        found += overlap(truth, segments)
-        actual_length += overlap(truth, truth)
-        predicted_length += overlap(segments, segments)
-    total = actual_length + predicted_length
-    if total <= 0.0:
-        return 1.0
-    return 2.0 * found / total
 
 
 def _flat_decoder_arrays(records, video_ids, probabilities, gate_by_video,
@@ -546,18 +518,18 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
             % (fold, len(component_ids), len(meta_ids), len(valid_ids)),
             flush=True,
         )
-        gold = GoldStandardCrossReferencer().fit(
+        gold = TemplateMatcher().fit(
             component_ids, records, n_work=5, n_slack=5
         )
         manifold_rows = _cat_rows(records, component_ids, "canonical")
-        manifold = NormalWorkManifold(seed=seed + fold).fit(manifold_rows)
+        manifold = PrototypeScorer(seed=seed + fold).fit(manifold_rows)
         del manifold_rows
         ensemble = _cat_rows(records, component_ids, "engines")
         vision_rows = _cat_rows(
             records, component_ids, "vision"
         ).reshape(-1)
         label_rows = _cat_rows(records, component_ids, "labels").reshape(-1)
-        consensus = OOFWeightedConsensusEngine().fit(
+        consensus = WeightedConsensus().fit(
             ensemble, vision_rows, (label_rows > 0.5).astype(np.int32)
         )
         del ensemble, vision_rows, label_rows

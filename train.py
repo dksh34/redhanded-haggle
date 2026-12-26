@@ -23,7 +23,7 @@ from engine.ensemble10 import (
     TABULAR_ENGINE_NAMES,
     VISION_ENGINE,
     EngineBank,
-    MetaAmplifier,
+    MetaBlender,
     engine_weights,
     meta_matrix,
 )
@@ -327,14 +327,6 @@ def fit_vision_calibrator(engine, video_ids, data, pca, norm, max_videos=300, se
     model = make_logistic_regression(alpha=1.0, max_iter=500, solver="lbfgs")
     model.fit(x, y)
     return (float(model.coef_[0, 0]), float(model.intercept_[0]))
-
-
-def apply_calibrator(values, calibrator):
-    if calibrator is None:
-        return values
-    slope, intercept = calibrator
-    z = np.clip(values * slope + intercept, -30.0, 30.0)
-    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
 
 
 def train_vision(train_ids, data, pca, epochs=12, seed=42, norm=None):
@@ -783,7 +775,7 @@ def nested_fold_meta(train_ids, valid_ids, data, args, seed, outer_preds):
         inner_flat["offsets"], ranks=True,
     )
     inner_binary = (inner_flat["labels"] > 0.5).astype(np.int32)
-    amplifier = MetaAmplifier(seed=seed, threads=args.threads)
+    amplifier = MetaBlender(seed=seed, threads=args.threads)
     amplifier.fit(inner_features, inner_binary)
     outer_flat = flat_from_predictions(
         valid_ids, data, {v: outer_preds[v] for v in valid_ids}
@@ -938,7 +930,7 @@ def train(args):
     ):
         train_rows = row_index(flat["offsets"], train_index)
         valid_rows = row_index(flat["offsets"], valid_index)
-        amplifier = MetaAmplifier(seed=args.seed + fold, threads=args.threads)
+        amplifier = MetaBlender(seed=args.seed + fold, threads=args.threads)
         amplifier.fit(features[train_rows], binary[train_rows])
         meta_oof[valid_rows] = amplifier.predict_proba(features[valid_rows])[:, 1]
         print(
@@ -979,7 +971,7 @@ def train(args):
     final_features = meta_matrix(
         flat["probabilities"], flat["vision"], weights, flat["offsets"], ranks=True
     )
-    meta_model = MetaAmplifier(seed=args.seed, threads=args.threads)
+    meta_model = MetaBlender(seed=args.seed, threads=args.threads)
     meta_model.fit(final_features, binary)
     params = (
         best["high_thresh"],
@@ -1120,7 +1112,7 @@ def refresh(args):
     ):
         train_rows = row_index(flat["offsets"], train_index)
         valid_rows = row_index(flat["offsets"], valid_index)
-        amplifier = MetaAmplifier(seed=args.seed + fold, threads=args.threads)
+        amplifier = MetaBlender(seed=args.seed + fold, threads=args.threads)
         amplifier.fit(features[train_rows], binary[train_rows])
         meta_oof[valid_rows] = amplifier.predict_proba(features[valid_rows])[:, 1]
     print("Tuning all engines with the current grid", flush=True)
@@ -1142,7 +1134,7 @@ def refresh(args):
         flush=True,
     )
     bundle = joblib.load(args.model_out)
-    bundle["meta"] = MetaAmplifier(seed=args.seed, threads=args.threads).fit(
+    bundle["meta"] = MetaBlender(seed=args.seed, threads=args.threads).fit(
         features, binary
     )
     bundle["engine_weights"] = weights

@@ -205,7 +205,3 @@ def decode_segments(probabilities, params, duration):
         float(duration),
     )
     return [[float(start), float(end)] for start, end in segments]
-
-
-def to_segments(segments):
-    return [[float(start), float(end)] for start, end in segments]

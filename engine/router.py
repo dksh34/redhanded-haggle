@@ -57,19 +57,3 @@ def build_gate(summaries, labels):
         np.asarray(labels, dtype=np.int32),
     )
     return model
-
-
-def gate_decision(video_summary_vector, gate_model, threshold):
-    probability = float(
-        gate_model.predict_proba(
-            np.asarray([video_summary_vector], dtype=np.float64)
-        )[0, 1]
-    )
-    return probability >= float(threshold), probability
-
-
-def blend_probabilities(neural_probability, expert_probability, alpha):
-    return (
-        float(alpha) * np.asarray(neural_probability, dtype=np.float32)
-        + (1.0 - float(alpha)) * np.asarray(expert_probability, dtype=np.float32)
-    )

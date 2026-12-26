@@ -220,23 +220,3 @@ def stream_1fps(
         full, full_stamps = _decode(container, size=width, keyframe_only=False)
 
     return np.ascontiguousarray(align_to_seconds(full, full_stamps, duration))
-
-
-def stream_frames(
-    source,
-    size=96,
-    timeout=DEFAULT_TIMEOUT,
-    session=None,
-    duration=None,
-    cache_path=None,
-):
-
-    frames = stream_1fps(
-        source,
-        duration=duration,
-        size=(size, size),
-        session=session,
-        timeout=timeout,
-        cache_path=cache_path,
-    )
-    return frames, np.arange(frames.shape[0], dtype=np.float32)

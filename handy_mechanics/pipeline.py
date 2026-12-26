@@ -5,19 +5,19 @@ import numpy as np
 
 from handy_mechanics.decoding import ProbabilityCalibrator, decode_threshold
 from handy_mechanics.deconstructor import (
-    CanonicalWorkspaceRemaker,
-    StructuralTrackDecomposer,
+    TrackSplitter,
+    VideoNormalizer,
 )
-from handy_mechanics.gold_crossref import GoldStandardCrossReferencer
+from handy_mechanics.gold_crossref import TemplateMatcher
 from handy_mechanics.kinematics import (
+    TemporalDerivatives,
     VarianceDamper,
-    MultiHorizonDerivativeEngine,
-    OOFWeightedConsensusEngine,
-    WithinVideoRankCalibrator,
+    VideoRankScaler,
+    WeightedConsensus,
 )
-from handy_mechanics.manifold import NormalWorkManifold
+from handy_mechanics.manifold import PrototypeScorer
 from handy_mechanics.neural_refiner import numpy_refiner_forward
-from handy_mechanics.online_learner import TestTimeSelfCalibrator
+from handy_mechanics.online_learner import TestTimeCalibrator
 
 FEATURE_NAMES = (
     ["engine_%d" % index for index in range(9)]
@@ -79,8 +79,8 @@ class FoldComponents:
         prefix = "handy_fold%d__" % self.fold_index
 
 
-        self.deformer = StructuralTrackDecomposer()
-        self.remaker = CanonicalWorkspaceRemaker(
+        self.deformer = TrackSplitter()
+        self.remaker = VideoNormalizer(
             clip=float(meta.get("remaker_clip", 20.0)),
             jitter=int(meta.get("remaker_jitter", 3)),
         )
@@ -109,10 +109,10 @@ class FoldComponents:
             "labels": gold_labels,
             "templates": templates,
         }
-        self.gold = GoldStandardCrossReferencer.from_state_dict(state)
+        self.gold = TemplateMatcher.from_state_dict(state)
 
 
-        self.consensus = OOFWeightedConsensusEngine.from_state_dict(
+        self.consensus = WeightedConsensus.from_state_dict(
             {
                 "tab_weights": np.asarray(
                     weights[prefix + "consensus__tab_weights"], dtype=np.float64
@@ -131,8 +131,8 @@ class FoldComponents:
         self.damper = VarianceDamper(
             lam=float(meta.get("damper_lam", 0.5))
         )
-        self.rank_calibrator = WithinVideoRankCalibrator()
-        self.derivative = MultiHorizonDerivativeEngine()
+        self.rank_calibrator = VideoRankScaler()
+        self.derivative = TemporalDerivatives()
 
 
         manifold_state = {
@@ -155,7 +155,7 @@ class FoldComponents:
                 weights[prefix + "manifold__ae_components"]
             ),
         }
-        self.manifold = NormalWorkManifold.from_state_dict(manifold_state)
+        self.manifold = PrototypeScorer.from_state_dict(manifold_state)
 
 
         weight_map = meta.get("refiner_weight_keys", {})
@@ -174,7 +174,7 @@ class FoldComponents:
         )
 
 
-        self.ttc = TestTimeSelfCalibrator(alpha=float(meta.get("ttc_alpha", 0.12)))
+        self.ttc = TestTimeCalibrator(alpha=float(meta.get("ttc_alpha", 0.12)))
 
         self.meta_weight = float(meta.get("meta_weight", 1.0))
         self.booster = None
@@ -303,7 +303,7 @@ class FoldComponents:
         ).reshape(-1)
 
 
-class HandyMechanicsPipeline:
+class RefinementPipeline:
 
 
     def __init__(self, base_dir):
