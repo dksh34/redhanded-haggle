@@ -363,8 +363,7 @@ def _split_tune_report(records, video_ids, seed=42):
     return tune_ids, report_ids
 
 
-def tune_decoder(records, video_ids, probabilities, labels_by_video,
-                 gate_by_video, durations):
+def tune_decoder(records, video_ids, probabilities, gate_by_video, durations):
 
     tune_ids, report_ids = _split_tune_report(records, video_ids, seed=42)
     tune_flat = _flat_decoder_arrays(
@@ -654,11 +653,9 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
 
     probability_parts = []
     label_parts = []
-    labels_by_video = {}
     gate_by_video = {}
     durations = {}
     for video_id in video_ids:
-        labels_by_video[video_id] = records[video_id]["labels"]
         gate_by_video[video_id] = records[video_id]["gate"]
         durations[video_id] = records[video_id]["duration"]
         probability_parts.append(oof_probability_no_vision[video_id])
@@ -711,7 +708,6 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
         records,
         video_ids,
         calibrated,
-        labels_by_video,
         gate_by_video,
         durations,
     )

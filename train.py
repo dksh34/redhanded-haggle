@@ -480,7 +480,7 @@ def save_oof(path, oof, data):
     return payload
 
 
-def oof_arrays(cached, video_ids, data):
+def oof_arrays(cached, video_ids):
 
     offsets = [0]
     probabilities = []
@@ -905,7 +905,7 @@ def train(args):
     save_oof(args.oof_cache, oof, data)
     with open(args.oof_cache, "rb") as handle:
         cached = pickle.load(handle)
-    flat = oof_arrays(cached, video_ids, data)
+    flat = oof_arrays(cached, video_ids)
     print("Tuning every engine on %d cached OOF videos" % len(video_ids), flush=True)
     engine_scores = []
     weights = engine_weights(flat["probabilities"], flat["labels"] > 0.5)
@@ -1094,7 +1094,7 @@ def refresh(args):
     missing = [v for v in video_ids if v not in cached]
     if missing:
         raise ValueError("%d videos missing from the OOF cache" % len(missing))
-    flat = oof_arrays(cached, video_ids, data)
+    flat = oof_arrays(cached, video_ids)
     binary = (flat["labels"] > 0.5).astype(np.int32)
     weights = engine_weights(flat["probabilities"], binary)
     features = meta_matrix(

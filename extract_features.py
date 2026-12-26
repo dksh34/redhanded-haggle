@@ -6,7 +6,6 @@ import random
 import threading
 import time
 from collections import OrderedDict
-from itertools import cycle
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import cv2
@@ -330,7 +329,7 @@ def _load_local_frames(videos_dir):
 
 def _process_record(
     record, session, embedder=None, local_frames=None,
-    worker_index=0, thread_count=1, embed_lock=None
+    thread_count=1, embed_lock=None
 ):
     acquired = False
     import torch
@@ -651,25 +650,20 @@ def build_features_cache(
     start = time.time()
     completed = 0
     completed_start = len(processed)
-    screen_bytes = sum(
-        int(np.asarray(value).nbytes) for value in screens.values()
-    )
 
     embed_lock = threading.Lock()
 
     screens = {}
     screen_bytes = 0
-    def _guarded(record, worker_index):
+    def _guarded(record):
         return _process_record(
             record, session, embedder,
-            local_frames, worker_index, min(4, max(1, workers)), embed_lock
+            local_frames, min(4, max(1, workers)), embed_lock
         )
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
-            executor.submit(
-                _guarded, record, worker_index
-            ): record
-            for record, worker_index in zip(pending, cycle(range(workers)))
+            executor.submit(_guarded, record): record
+            for record in pending
         }
         for future in as_completed(futures):
             frame_df, _, video_embeddings, error = future.result()
