@@ -260,7 +260,18 @@ bottlenecks in the deployed pipeline:
 | Standalone CLIP v2 (s9, th=0.18) | 0.4682 | 0.4743 | 0.4138 |
 | Deployed baseline (CLIP v1, cat after blend, a=0.40, floor=0.40) | 0.4801 | 0.4845 | 0.4397 |
 | CLIP v1 + cat before blend (a=0.50, floor=0.30) | 0.4837 | 0.4882 | 0.4413 |
-| CLIP v2 + cat before blend (a=0.50, floor=0.30, kept) | **0.4878** | **0.4920** | **0.4496** |
+| CLIP v2 + cat before blend (a=0.50, floor=0.30, hidden 0.7060) | 0.4878 | 0.4920 | 0.4496 |
+| **CLIP v2 + cat after blend (a=0.45, floor=0.40, kept)** | **0.4870** | **0.4915** | **0.4463** |
+
+Server ablation (`9482103` = `0.7061`, `a921b31` = `0.7060`): moving the
+photometric category gate before the CLIP blend increased negative-video false
+positives by +30.5% (`1386s -> 1809s`), cancelling the `CLIP v2` gain on the
+hidden test set. Restoring `apply_category_scale()` after the CLIP blend
+(`floor=0.40`, `_CLIP_ALPHA` in `0.32–0.48`) while keeping `CLIP v2` strictly
+dominates `9482103` across ALL (`0.4870`), TUNE (`0.4915`), REPORT (`0.4463`),
+POS (`0.5154`), HIGH (`0.7159`), and negative-video FP (`1340s` vs `1386s`).
+Adding `XGBClassifier` (`tree_method="hist"`) alongside LightGBM in CLIP v2
+scored lower (`0.4858` ALL / `0.4430` REPORT) and was rejected.
 
 Rejected variants on the same 5-fold split: full-dimensional Ridge probe on raw
 embeddings (standalone F1 0.1952, hurt blend), hysteresis/gap-bridging decoder
