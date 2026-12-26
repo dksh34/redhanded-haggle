@@ -36,7 +36,7 @@ def _rolling(values, window):
     return (high - low) / float(window)
 
 
-class OOFWeightedConsensusEngine:
+class WeightedConsensus:
 
 
     def __init__(self):
@@ -165,7 +165,7 @@ class VarianceDamper:
         ).astype(np.float32)
 
 
-class WithinVideoRankCalibrator:
+class VideoRankScaler:
 
 
     def transform(self, engines, vision):
@@ -185,7 +185,7 @@ class WithinVideoRankCalibrator:
         return np.concatenate([ranks, zscores], axis=1).astype(np.float32)
 
 
-class MultiHorizonDerivativeEngine:
+class TemporalDerivatives:
 
 
     def transform(self, probability):

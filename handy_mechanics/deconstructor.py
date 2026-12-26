@@ -60,7 +60,7 @@ def median_filter_3(values):
     return np.median(stack, axis=0).astype(np.float32)
 
 
-class StructuralTrackDecomposer:
+class TrackSplitter:
 
 
     def decompose(self, features, engine_stream=None):
@@ -106,7 +106,7 @@ class StructuralTrackDecomposer:
         return np.asarray(rows, dtype=np.float32)
 
 
-class CanonicalWorkspaceRemaker:
+class VideoNormalizer:
 
 
     def __init__(self, clip=20.0, jitter=3):
@@ -130,9 +130,9 @@ class CanonicalWorkspaceRemaker:
         q25 = np.percentile(features, 25, axis=0)
         q75 = np.percentile(features, 75, axis=0)
         iqr = (q75 - q25).astype(np.float32)
-        normalised = (features - median) / (iqr + 1e-5)
-        normalised = np.clip(normalised, -self.clip, self.clip)
-        denoised = median_filter_3(normalised)
+        normalized = (features - median) / (iqr + 1e-5)
+        normalized = np.clip(normalized, -self.clip, self.clip)
+        denoised = median_filter_3(normalized)
         if self.jitter > 3:
             denoised = median_filter_3(denoised)
         difference = np.zeros_like(denoised)

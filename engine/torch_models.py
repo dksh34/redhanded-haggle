@@ -93,21 +93,21 @@ class ResTabNetClassifier:
         rows = np.asarray(rows, dtype=np.float32)
         labels = np.asarray(labels, dtype=np.float32)
         self.scaler = scaled_input_pipeline()
-        normalised = self.scaler.fit_transform(rows).astype(np.float32)
+        normalized = self.scaler.fit_transform(rows).astype(np.float32)
         self.model = ResTabNet(
-            normalised.shape[1], hidden_dim=self.hidden_dim, dropout=self.dropout
+            normalized.shape[1], hidden_dim=self.hidden_dim, dropout=self.dropout
         )
-        optimiser = torch.optim.AdamW(
+        optimizer = torch.optim.AdamW(
             self.model.parameters(), lr=self.lr, weight_decay=1e-4
         )
         total = max(self.epochs, 1)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimiser, T_max=total
+            optimizer, T_max=total
         )
         positives = float(labels.sum())
         negatives = float(labels.shape[0] - positives)
         weight_pos = negatives / max(positives, 1.0)
-        inputs = torch.from_numpy(normalised)
+        inputs = torch.from_numpy(normalized)
         targets = torch.from_numpy(labels)
         generator = torch.Generator().manual_seed(self.seed)
         self.model.train()
@@ -115,7 +115,7 @@ class ResTabNetClassifier:
             order = torch.randperm(inputs.shape[0], generator=generator)
             for start in range(0, inputs.shape[0], self.batch_size):
                 index = order[start:start + self.batch_size]
-                optimiser.zero_grad()
+                optimizer.zero_grad()
                 logits = self.model(inputs[index])
                 target = targets[index]
                 weight = 1.0 + (weight_pos - 1.0) * target
@@ -123,18 +123,18 @@ class ResTabNetClassifier:
                     logits, target, weight=weight, reduction="mean"
                 )
                 loss.backward()
-                optimiser.step()
+                optimizer.step()
             scheduler.step()
         self.model.eval()
         return self
 
     def predict_proba(self, rows):
         rows = np.asarray(rows, dtype=np.float32)
-        normalised = self.scaler.transform(rows).astype(np.float32)
-        outputs = np.zeros(normalised.shape[0], dtype=np.float32)
+        normalized = self.scaler.transform(rows).astype(np.float32)
+        outputs = np.zeros(normalized.shape[0], dtype=np.float32)
         with torch.no_grad():
-            for start in range(0, normalised.shape[0], 8192):
-                chunk = torch.from_numpy(normalised[start:start + 8192])
+            for start in range(0, normalized.shape[0], 8192):
+                chunk = torch.from_numpy(normalized[start:start + 8192])
                 logits = self.model(chunk)
                 outputs[start:start + 8192] = (
                     torch.sigmoid(logits).numpy().astype(np.float32)

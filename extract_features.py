@@ -97,44 +97,10 @@ EMBED_DIMS = 1024
 EMBED_DTYPE = np.float16
 DEFAULT_WORKERS = 6
 CHECKPOINT_EVERY = 50
-SCREEN_CHECKPOINT_EVERY = 500
 REQUEST_TIMEOUT = (10, 60)
 DEFAULT_TOTAL_VIDEOS = 1500
 DEFAULT_POSITIVES = 800
 DEFAULT_EXTRA_NEGATIVES = 1500
-SCREEN_BUDGET_MB = 400
-
-
-def download_video(url, dest, timeout=120, retries=2):
-
-    import requests
-
-    if os.path.exists(dest) and os.path.getsize(dest) > 1024:
-        return dest
-    parent = os.path.dirname(dest)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = dest + ".part"
-    last_error = None
-    for attempt in range(retries):
-        try:
-            with requests.get(url, stream=True, timeout=timeout) as response:
-                response.raise_for_status()
-                with open(tmp, "wb") as handle:
-                    for chunk in response.iter_content(chunk_size=1024 * 1024):
-                        if chunk:
-                            handle.write(chunk)
-            os.replace(tmp, dest)
-            return dest
-        except Exception as exc:
-            last_error = exc
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            time.sleep(1.0 * (attempt + 1))
-    raise last_error
 
 
 def safe_duration(record):
@@ -164,111 +130,6 @@ def label_second_fraction(segments, second, duration):
 def label_second(segments, second, duration):
 
     return 1 if label_second_fraction(segments, second, duration) > 0.0 else 0
-
-
-def smooth_probabilities(probabilities, window=3):
-    series = pd.Series(np.asarray(probabilities, dtype=float))
-    return series.rolling(window, center=True, min_periods=1).mean().to_numpy()
-
-
-def filter_short_runs(mask, min_len):
-    result = np.asarray(mask, dtype=bool).copy()
-    n = result.shape[0]
-    i = 0
-    while i < n:
-        if not result[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and result[j]:
-            j += 1
-        if (j - i) < min_len:
-            result[i:j] = False
-        i = j
-    return result
-
-
-def mask_to_segments(mask, duration):
-    mask = np.asarray(mask, dtype=bool)
-    segments = []
-    i = 0
-    n = mask.shape[0]
-    while i < n:
-        if not mask[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and mask[j]:
-            j += 1
-        start = max(0.0, float(i))
-        end = min(float(duration), float(j))
-        if end > start:
-            segments.append([round(start, 3), round(end, 3)])
-        i = j
-    return segments
-
-
-def _merge_intervals(segments):
-    intervals = []
-    for start, end in segments:
-        start = float(start)
-        end = float(end)
-        if end > start:
-            intervals.append((start, end))
-    intervals.sort()
-    merged = []
-    for start, end in intervals:
-        if merged and start <= merged[-1][1]:
-            if end > merged[-1][1]:
-                merged[-1] = (merged[-1][0], end)
-        else:
-            merged.append((start, end))
-    return merged
-
-
-def segment_iou(predicted, truth):
-    predicted = _merge_intervals(predicted)
-    truth = _merge_intervals(truth)
-    if not predicted and not truth:
-        return 1.0
-    if not predicted or not truth:
-        return 0.0
-    i = 0
-    j = 0
-    intersection = 0.0
-    while i < len(predicted) and j < len(truth):
-        start = max(predicted[i][0], truth[j][0])
-        end = min(predicted[i][1], truth[j][1])
-        if end > start:
-            intersection += end - start
-        if predicted[i][1] < truth[j][1]:
-            i += 1
-        else:
-            j += 1
-    union = (
-        sum(end - start for start, end in predicted)
-        + sum(end - start for start, end in truth)
-        - intersection
-    )
-    return 1.0 if union <= 0 else intersection / union
-
-
-def probabilities_to_segments(
-    probabilities, threshold, min_len, duration, window=3, merge_gap=0
-):
-    smoothed = smooth_probabilities(probabilities, window=window)
-    mask = smoothed >= float(threshold)
-    mask = filter_short_runs(mask, int(min_len))
-    segments = mask_to_segments(mask, duration)
-    if merge_gap > 0:
-        merged = []
-        for start, end in segments:
-            if merged and float(start) - float(merged[-1][1]) <= float(merge_gap):
-                merged[-1][1] = end
-            else:
-                merged.append([start, end])
-        segments = merged
-    return segments
 
 
 STACK_EXTRA_COLS = ["neural_prob", "neural_roll3", "neural_roll9"]
@@ -324,25 +185,6 @@ def frame_table(rgb_frames, duration):
     return frame_df
 
 
-def screen_tensor(thumbs):
-
-    if thumbs.ndim == 4:
-        layer = thumbs.astype(np.float32) / 255.0
-    else:
-        layer = np.zeros((0, SCREEN_SIZE, SCREEN_SIZE, 3), dtype=np.float32)
-    steps = layer.shape[0]
-    small = np.zeros((steps, SCREEN_SIZE, SCREEN_SIZE, 6), dtype=np.float32)
-    if steps:
-        small[:, :, :, :3] = layer
-        small[1:, :, :, 3:] = np.abs(layer[1:] - layer[:-1])
-    upscaled = np.zeros((steps, FRAME_SIZE, FRAME_SIZE, 6), dtype=np.float32)
-    for index in range(steps):
-        upscaled[index] = cv2.resize(
-            small[index], (FRAME_SIZE, FRAME_SIZE), interpolation=cv2.INTER_LINEAR
-        )
-    return np.transpose(upscaled, (0, 3, 1, 2)).astype(np.float32)
-
-
 def build_embedder(pretrained=True):
 
     import timm
@@ -354,13 +196,13 @@ def build_embedder(pretrained=True):
     return model
 
 
-_NORMALISATION = {}
+_NORMALIZATION = {}
 
 
-def _normalisation(model):
+def _normalization(model):
     key = id(model)
-    if key in _NORMALISATION:
-        return _NORMALISATION[key]
+    if key in _NORMALIZATION:
+        return _NORMALIZATION[key]
     mean = [0.485, 0.456, 0.406]
     std = [0.229, 0.224, 0.225]
     try:
@@ -375,7 +217,7 @@ def _normalisation(model):
         np.asarray(mean, dtype=np.float32).reshape(1, 3, 1, 1),
         np.asarray(std, dtype=np.float32).reshape(1, 3, 1, 1),
     )
-    _NORMALISATION[key] = value
+    _NORMALIZATION[key] = value
     return value
 
 
@@ -385,7 +227,7 @@ def embed_frames(model, rgb_frames, batch_size=64):
         return np.zeros((0, EMBED_DIMS), dtype=EMBED_DTYPE)
     import torch
 
-    mean, std = _normalisation(model)
+    mean, std = _normalization(model)
     mean_tensor = torch.from_numpy(mean)
     std_tensor = torch.from_numpy(std)
     outputs = []
@@ -847,15 +689,11 @@ def build_features_cache(
                 if video_embeddings is not None:
                     embeddings[frame_id] = video_embeddings
                     processed.add(frame_id)
-                if thumbs is not None and screen_bytes < SCREEN_BUDGET_MB * 1024 * 1024:
-                    pass
             if completed % CHECKPOINT_EVERY == 0 or completed == len(pending):
                 elapsed = max(time.time() - start, 1e-6)
                 merged = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
                 _atomic_pickle(cache_path, merged, is_frame=True)
                 _atomic_pickle(embed_path, embeddings)
-                if completed % SCREEN_CHECKPOINT_EVERY == 0 or completed == len(pending):
-                    pass
                 print(
                     "Checkpoint %d/%d | %.2f videos/sec | %d rows | %d videos | %d embeddings | %.1f MB | failed %d"
                     % (
@@ -897,18 +735,6 @@ def build_features_cache(
     if errors:
         print("First failure: %s" % errors[0], flush=True)
     return merged
-
-
-def extract_video_features(path, duration=None, embedder=None):
-
-    frames = stream_1fps(path, duration=duration, size=(FRAME_SIZE, FRAME_SIZE))
-    frame_df, thumbs, embeddings = video_features(
-        frames, duration, embedder=embedder
-    )
-    for column in frame_df.columns:
-        if column != "video_id":
-            frame_df[column] = frame_df[column].astype(np.float32)
-    return frame_df, thumbs, embeddings
 
 
 def parse_args(argv=None):

@@ -333,14 +333,6 @@ def numpy_vision_logits(weights, prefix, inputs, dilations=(1, 2, 4, 8, 16)):
     )
 
 
-def _export_torch_weights(prefix, state, arrays):
-    for name, value in state.items():
-        if "num_batches_tracked" in name:
-            continue
-        key = _sanitize(prefix, name)
-        arrays[key] = np.asarray(value, dtype=np.float32)
-
-
 def _predict_restabnet(rows, weights, prefix="restabnet"):
     scaled = transform_scaler(rows, weights, prefix=prefix + "__scaler")
     hidden = scaled @ weights[prefix + "__stem__0__weight"].T + weights[

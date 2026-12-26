@@ -148,7 +148,7 @@ def test_fractional_labels_static_pause_and_decode_grid():
 
 def test_ensemble10_stack_and_meta():
     from engine.ensemble10 import (
-        MetaAmplifier,
+        MetaBlender,
         TABULAR_ENGINE_NAMES,
         engine_weights,
         meta_matrix,
@@ -170,7 +170,7 @@ def test_ensemble10_stack_and_meta():
         240,
         len(TABULAR_ENGINE_NAMES) + 11 + len(TABULAR_ENGINE_NAMES) + 2,
     )
-    amplifier = MetaAmplifier(threads=1).fit(features, labels)
+    amplifier = MetaBlender(threads=1).fit(features, labels)
     blended = amplifier.predict_proba(features)[:, 1]
     assert blended.shape == (240,)
     assert float(blended.min()) >= 0.0 and float(blended.max()) <= 1.0

@@ -24,15 +24,6 @@ def embed_projection(input_dim=1024, out_dim=PROJ_DIM, seed=2024):
     return matrix
 
 
-def project_embeddings(embeddings, projection):
-    if embeddings is None:
-        return np.zeros((0, PROJ_DIM), dtype=np.float32)
-    values = np.asarray(embeddings, dtype=np.float32)
-    if values.ndim == 1:
-        values = values.reshape(-1, projection.shape[0])
-    return np.asarray(values @ projection, dtype=np.float32)
-
-
 def resample_matrix(matrix, points=TEMPLATE_POINTS):
 
     matrix = np.asarray(matrix, dtype=np.float32)
@@ -70,7 +61,7 @@ def rolling_mean(values, window, axis=0):
     return ((high - low) / float(window)).astype(np.float32)
 
 
-def normalise_rows(matrix):
+def normalize_rows(matrix):
     matrix = np.asarray(matrix, dtype=np.float32)
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     return matrix / np.maximum(norms, 1e-6)
@@ -104,10 +95,10 @@ def window_descriptor(descriptor, window=7, points=None):
     values = rolling_mean(descriptor, window)
     if points is not None:
         values = resample_matrix(values, points=points)
-    return normalise_rows(values)
+    return normalize_rows(values)
 
 
-class GoldStandardCrossReferencer:
+class TemplateMatcher:
 
 
     def __init__(self, temperature=0.12):

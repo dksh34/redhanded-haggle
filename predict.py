@@ -26,7 +26,7 @@ from handy_mechanics.decoding import (
     moving_average_smooth,
 )
 from handy_mechanics.gold_crossref import embed_projection
-from handy_mechanics.pipeline import HandyMechanicsPipeline
+from handy_mechanics.pipeline import RefinementPipeline
 
 FRAME_SIZE = 160
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
@@ -65,7 +65,7 @@ def _get_base():
 def _get_handy():
     global _HANDY
     if _HANDY is None:
-        _HANDY = HandyMechanicsPipeline(BASE_DIR)
+        _HANDY = RefinementPipeline(BASE_DIR)
     return _HANDY
 
 

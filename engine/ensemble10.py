@@ -101,7 +101,7 @@ def scaled_input_pipeline():
     )
 
 
-class CalibratedLinearEngine:
+class CalibratedLogistic:
 
 
     def __init__(self, c_values=(0.05, 0.2, 1.0), seed=42):
@@ -268,7 +268,7 @@ def make_engines(seed=42, threads=6):
     engines["restabnet"] = ResTabNetClassifier(
         threads=min(threads, 4), seed=seed
     )
-    engines["linear"] = CalibratedLinearEngine(seed=seed)
+    engines["linear"] = CalibratedLogistic(seed=seed)
     return engines
 
 
@@ -405,7 +405,7 @@ def meta_matrix(probabilities, vision, weights, offsets, ranks=True):
     return np.concatenate(blocks, axis=1).astype(np.float32)
 
 
-class MetaAmplifier:
+class MetaBlender:
 
 
     def __init__(self, seed=42, threads=6, blend=0.15, estimators=700,
@@ -458,22 +458,3 @@ class MetaAmplifier:
         mixed = self.blend * linear + (1.0 - self.blend) * boosted
         mixed = np.clip(mixed, 1e-6, 1.0 - 1e-6)
         return np.stack([1.0 - mixed, mixed], axis=1)
-
-
-def engine_report(probabilities, labels, names=None):
-
-    names = names or TABULAR_ENGINE_NAMES
-    report = []
-    for column, name in enumerate(names):
-        try:
-            auc = float(roc_auc_score(labels, probabilities[:, column]))
-        except ValueError:
-            auc = 0.5
-        report.append(
-            {
-                "engine": name,
-                "auc": auc,
-                "mean_probability": float(probabilities[:, column].mean()),
-            }
-        )
-    return report

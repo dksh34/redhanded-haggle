@@ -72,7 +72,7 @@ class ResidualBottleneckAutoencoder:
         return instance
 
 
-class NormalWorkManifold:
+class PrototypeScorer:
 
 
     def __init__(self, n_clusters=24, hidden=64, bottleneck=8, epochs=8,
@@ -90,7 +90,7 @@ class NormalWorkManifold:
         self.recon_scale = 1.0
         self.dist_scale = 1.0
 
-    def _normalise(self, rows):
+    def _normalize(self, rows):
         rows = np.asarray(rows, dtype=np.float32)
         return np.clip(
             (rows - self.center) / self.scale, -15.0, 15.0
@@ -116,9 +116,9 @@ class NormalWorkManifold:
         q95 = np.percentile(rows, 95, axis=0)
         q05 = np.percentile(rows, 5, axis=0)
         self.scale = np.maximum((q95 - q05) / 3.29, 1e-3).astype(np.float32)
-        normalised = self._normalise(rows)
-        unit = normalised / np.maximum(
-            np.linalg.norm(normalised, axis=1, keepdims=True), 1e-6
+        normalized = self._normalize(rows)
+        unit = normalized / np.maximum(
+            np.linalg.norm(normalized, axis=1, keepdims=True), 1e-6
         )
         clusters = int(min(self.n_clusters, max(1, rows.shape[0])))
         try:
@@ -132,32 +132,32 @@ class NormalWorkManifold:
                 random_state=self.seed,
             )
             kmeans.fit(unit)
-            centres = np.asarray(kmeans.cluster_centers_, dtype=np.float32)
+            centers = np.asarray(kmeans.cluster_centers_, dtype=np.float32)
         except Exception:
 
             index = rng.choice(unit.shape[0], clusters, replace=False)
-            centres = unit[index].astype(np.float32)
-        self.prototypes = centres / np.maximum(
-            np.linalg.norm(centres, axis=1, keepdims=True), 1e-6
+            centers = unit[index].astype(np.float32)
+        self.prototypes = centers / np.maximum(
+            np.linalg.norm(centers, axis=1, keepdims=True), 1e-6
         )
         auto_cap = min(int(rows.shape[0]), 8000)
         self.model = ResidualBottleneckAutoencoder(
-            normalised.shape[1], self.hidden, self.bottleneck
+            normalized.shape[1], self.hidden, self.bottleneck
         )
-        self.model.fit(normalised[:auto_cap])
-        dist, recon = self._raw_scores(normalised)
+        self.model.fit(normalized[:auto_cap])
+        dist, recon = self._raw_scores(normalized)
         self.dist_scale = max(float(np.percentile(dist, 95)), 1e-3)
         self.recon_scale = max(float(np.percentile(recon, 95)), 1e-3)
         return self
 
-    def _raw_scores(self, normalised):
-        unit = normalised / np.maximum(
-            np.linalg.norm(normalised, axis=1, keepdims=True), 1e-6
+    def _raw_scores(self, normalized):
+        unit = normalized / np.maximum(
+            np.linalg.norm(normalized, axis=1, keepdims=True), 1e-6
         )
         similarity = unit @ self.prototypes.T
         distance = 1.0 - similarity.max(axis=1)
-        output = self.model.reconstruct(normalised)
-        recon = ((normalised - output) ** 2).mean(axis=1)
+        output = self.model.reconstruct(normalized)
+        recon = ((normalized - output) ** 2).mean(axis=1)
         return distance.astype(np.float32), recon.astype(np.float32)
 
     def transform(self, rows):
@@ -166,8 +166,8 @@ class NormalWorkManifold:
             rows = rows.reshape(1, -1)
         if rows.shape[0] == 0:
             return np.zeros((0, len(MANIFOLD_COLS)), dtype=np.float32)
-        normalised = self._normalise(rows)
-        distance, recon = self._raw_scores(normalised)
+        normalized = self._normalize(rows)
+        distance, recon = self._raw_scores(normalized)
         scaled_distance = np.clip(distance / self.dist_scale, 0.0, 8.0)
         scaled_recon = np.clip(recon / self.recon_scale, 0.0, 8.0)
         score = np.exp(-0.5 * (scaled_distance + scaled_recon)).astype(np.float32)

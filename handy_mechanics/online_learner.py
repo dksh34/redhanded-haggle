@@ -109,7 +109,7 @@ class OnlineAutoLearner:
         return float(sum(max(0.0, end - start) for start, end in segments))
 
 
-class TestTimeSelfCalibrator:
+class TestTimeCalibrator:
 
 
     def __init__(self, alpha=0.12):
@@ -128,7 +128,7 @@ class TestTimeSelfCalibrator:
         median = float(np.median(margin))
         mad = float(np.median(np.abs(margin - median)))
         scale = max(mad * 1.4826, 0.02)
-        normalised = np.clip((margin - median) / scale, -2.5, 2.5)
+        normalized = np.clip((margin - median) / scale, -2.5, 2.5)
         logit = np.log(probability / (1.0 - probability))
-        adjusted = np.clip(logit + self.alpha * normalised, -30.0, 30.0)
+        adjusted = np.clip(logit + self.alpha * normalized, -30.0, 30.0)
         return (1.0 / (1.0 + np.exp(-adjusted))).astype(np.float32)
