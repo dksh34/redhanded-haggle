@@ -1,10 +1,8 @@
-"""Stage-0 gate and Stage-1 expert blending."""
-
 import numpy as np
 
 
 def video_summary(features, temporal, duration):
-    """Compact per-video summary used by the Stage 0 early-exit gate."""
+
     matrix = np.asarray(features, dtype=np.float32)
     extra = np.asarray(temporal, dtype=np.float32)
     if matrix.ndim != 2 or matrix.shape[0] == 0:
@@ -36,7 +34,7 @@ def video_summary(features, temporal, duration):
 
 
 def build_gate(summaries, labels):
-    """Stage 0 gate: shallow boosted trees over per-video summaries."""
+
     import lightgbm as lgb
 
     model = lgb.LGBMClassifier(

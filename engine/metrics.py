@@ -1,6 +1,3 @@
-"""Haggle competition metric implementation."""
-
-
 def overlap(a, b):
     found = 0.0
     for start_a, end_a in a:
@@ -14,7 +11,7 @@ def overlap(a, b):
 
 
 def competition_f1(actual, predicted):
-    """Compute duration-weighted continuous F1 over all videos."""
+
     found = overlap(actual, predicted)
     actual_length = overlap(actual, actual)
     predicted_length = overlap(predicted, predicted)

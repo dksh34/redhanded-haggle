@@ -1,9 +1,3 @@
-"""Torch-only model classes used at training time only.
-
-``predict.py`` and its imports never load this module, so inference needs no
-torch installation.
-"""
-
 import numpy as np
 import torch
 from torch import nn
@@ -13,7 +7,7 @@ from engine.temporal_net import ResidualDilatedBlock
 
 
 class VisionSequenceEngine(nn.Module):
-    """Dilated temporal net with a BiGRU over visual embedding windows."""
+
 
     def __init__(self, embed_dim=24, scalar_dim=64, temporal_dim=4, hidden=128):
         super().__init__()
@@ -59,7 +53,7 @@ class _ResidualBlock(nn.Module):
 
 
 class ResTabNet(nn.Module):
-    """Residual tabular MLP with LayerNorm, SiLU and dropout."""
+
 
     def __init__(self, input_dim, hidden_dim=128, dropout=0.25):
         super().__init__()
@@ -79,7 +73,7 @@ class ResTabNet(nn.Module):
 
 
 class ResTabNetClassifier:
-    """Small sklearn-style wrapper so slot 8 fits the shared bank."""
+
 
     def __init__(self, epochs=14, hidden_dim=128, batch_size=4096, lr=2e-3,
                  seed=42, threads=4, dropout=0.25):

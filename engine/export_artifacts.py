@@ -1,11 +1,3 @@
-"""Export the trained base ensemble to version-safe inference artifacts.
-
-Outputs:
-    redhanded_weights.npz   NumPy arrays for all non-booster weights
-    redhanded_meta.json     Column names, calibrators, thresholds, metadata
-    boosters/*.txt,.json,.cbm Native LightGBM / XGBoost / CatBoost models
-"""
-
 import json
 import os
 
@@ -21,7 +13,7 @@ from engine.native_models import (
 
 
 def export_base_artifacts(base_dir=".", model_path=None, torch_path=None):
-    """Read model.joblib + redhanded_engine.pt and write pure artifacts."""
+
     import torch
 
     if model_path is None:

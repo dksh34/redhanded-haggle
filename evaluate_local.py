@@ -1,13 +1,3 @@
-"""Estimate competition F1 locally from cached out-of-fold curves.
-
-This uses person-grouped out-of-fold temporal curves and an untouched
-person-grouped tune/report split. It never reads hidden test data.
-
-Usage:
-    python evaluate_local.py --oof-cache oof_cache.pkl --handy-oof handy_oof.pkl
-    python evaluate_local.py --category-oof category_oof.pkl
-"""
-
 import argparse
 import json
 import pickle

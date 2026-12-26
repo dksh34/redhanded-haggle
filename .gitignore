@@ -19,3 +19,4 @@ model.joblib
 redhanded_engine.pt
 *.pt
 handy_train.log
+.pytest_cache/

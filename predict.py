@@ -1,17 +1,3 @@
-"""Offline prediction for RedHanded + HandyMechanics (no torch needed).
-
-Default usage (Haggle style):
-    python predict.py
-
-Reads ``test/videos.csv`` (located next to this file or in the CWD), uses
-``test/embeddings.npz`` and ``test/frames/`` when present, trains a small
-CLIP-embedding model from ``train/embeddings.npz`` when available, and writes
-``predictions.csv`` next to this file with columns ``id,start,end``.
-
-Optional single-video testing:
-    python predict.py --video path/to/video.mp4 --duration 45
-"""
-
 import argparse
 import csv
 import json
@@ -26,21 +12,21 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from engine.native_models import load_base_artifacts  # noqa: E402
-from engine.router import video_summary  # noqa: E402
-from extract_features import (  # noqa: E402
+from engine.native_models import load_base_artifacts
+from engine.router import video_summary
+from extract_features import (
     FEATURE_COLS,
     TEMPORAL_COLS,
     enrich_context,
     video_features,
 )
-from handy_mechanics.decoding import (  # noqa: E402
+from handy_mechanics.decoding import (
     ProbabilityCalibrator,
     decode_threshold,
     moving_average_smooth,
 )
-from handy_mechanics.gold_crossref import embed_projection  # noqa: E402
-from handy_mechanics.pipeline import HandyMechanicsPipeline  # noqa: E402
+from handy_mechanics.gold_crossref import embed_projection
+from handy_mechanics.pipeline import HandyMechanicsPipeline
 
 FRAME_SIZE = 160
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
@@ -480,7 +466,7 @@ def _clip_decode_f1(truth_by_id, curves, durations):
 
 
 def _fit_clip_bundle(items, components=12, seeds=(42, 1, 2)):
-    """Fit a PCA basis and seed-averaged LightGBM bundle on items."""
+
     from sklearn.decomposition import PCA
     import lightgbm as lgb
 
@@ -540,7 +526,7 @@ def _fit_clip_bundle(items, components=12, seeds=(42, 1, 2)):
 
 
 def _train_clip_model(train_dir):
-    """Train a lightweight LightGBM model on provided train CLIP embeddings."""
+
     global _CLIP_MODEL, _CLIP_CHECKED
     if _CLIP_CHECKED:
         return _CLIP_MODEL
@@ -613,7 +599,7 @@ def _train_clip_model(train_dir):
     items = [item for item in items if item["embeddings"].shape[1] == width]
     if len(items) < 4:
         return None
-    # Group split by person for a quick internal check of embedding strength.
+
     persons = sorted(set(item["person"] for item in items if item["person"]))
     train_items = items
     valid_items = []
@@ -692,7 +678,7 @@ def _train_clip_model(train_dir):
             "CLIP model trained on %d videos" % len(train_items),
             file=sys.stderr,
         )
-    # Refit on every available training video after the held-person estimate.
+
     try:
         bundle = _fit_clip_bundle(items, components=components, seeds=(42, 1, 2))
     except Exception:
@@ -724,7 +710,7 @@ def _get_clip_model(train_dir=None):
 
 def apply_category_scale(probability, good_probability,
                          gamma=CATEGORY_GAMMA, floor=CATEGORY_FLOOR):
-    """Scale a temporal curve down when the video looks like a good video."""
+
     values = np.asarray(probability, dtype=np.float32).reshape(-1)
     good = min(1.0, max(0.0, float(good_probability)))
     base = min(1.0, max(0.0, float(floor)))
@@ -831,7 +817,7 @@ def _align_curve(values, steps):
 
 
 def _usable_embeddings(value, expected_dim):
-    """Return embeddings only when they match the trained feature width."""
+
     global _WARNED_EMBED_DIM
     try:
         array = np.asarray(value, dtype=np.float32)
@@ -1008,7 +994,7 @@ def _frames_from_any_path(path, duration, candidates):
         frames = _frames_from_directory(path)
         if frames is not None:
             return frames
-        # Some archives store one sub-directory per video inside a parent.
+
         for root, dirs, _ in os.walk(path):
             for name in dirs:
                 if name in candidates:
@@ -1066,13 +1052,13 @@ def load_frames(test_dir, video_id, raw_id, stem, duration=None,
     if not test_dir:
         return None
     frames_root = os.path.join(test_dir, "frames")
-    # Whole-frame archives next to videos.csv.
+
     for name in ("frames.npz", "frames.npy", "frames.pkl", "redhanded_frames.pkl"):
         for path in (os.path.join(test_dir, name), os.path.join(frames_root, name)):
             frames = _frames_from_archive(path, candidates)
             if frames is not None:
                 return frames
-    # Per-video direct matches inside frames/.
+
     for root in (frames_root, os.path.join(test_dir, "videos"), test_dir):
         if not os.path.isdir(root):
             continue
@@ -1089,7 +1075,7 @@ def load_frames(test_dir, video_id, raw_id, stem, duration=None,
                 if frames is not None:
                     return frames
     if os.path.isdir(frames_root):
-        # Images directly inside frames/ named <video_id>_0001.jpg.
+
         names = []
         prefixes = tuple(
             item.lower() + "_" for item in candidates if item
@@ -1109,7 +1095,7 @@ def load_frames(test_dir, video_id, raw_id, stem, duration=None,
                     frames.append(image)
             if frames:
                 return np.stack(frames, axis=0)
-        # Nested layout: frames/<person>/<video_id>/... or frames/<video_id>/...
+
         for root, dirs, files in os.walk(frames_root):
             for name in list(dirs):
                 full = os.path.join(root, name)
@@ -1149,7 +1135,7 @@ def _frames_source_frames(record, test_dir):
     )
     if frames is not None:
         return _resample_frames(frames, duration)
-    # Offline only: never fetch remote URLs during inference.
+
     source = record.get("video_path")
     if source and os.path.isfile(str(source)):
         try:
@@ -1177,7 +1163,7 @@ def _fit_length(array, steps, width=None):
 
 
 def predict_record(record, test_dir=None):
-    """Predict segments for one video record. Returns (segments, info)."""
+
     base = _get_base()
     handy = _get_handy()
     raw_embeddings = lookup_embeddings(

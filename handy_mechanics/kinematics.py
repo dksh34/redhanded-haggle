@@ -1,5 +1,3 @@
-"""Sub-engines 9-12: consensus, uncertainty, within-video ranks and dynamics."""
-
 import numpy as np
 
 
@@ -39,7 +37,7 @@ def _rolling(values, window):
 
 
 class OOFWeightedConsensusEngine:
-    """Weight the 10 engines by OOF ranking skill; vision has its own weight."""
+
 
     def __init__(self):
         self.tab_weights = np.ones(9, dtype=np.float64) / 9.0
@@ -70,7 +68,7 @@ class OOFWeightedConsensusEngine:
         total = float(sum(skills) + vision_skill)
         self.tab_weights = np.asarray(skills, dtype=np.float64) / total
         self.vision_weight = float(vision_skill / total)
-        # Separate Platt calibration for the vision engine.
+
         sample = np.arange(labels.shape[0])
         if sample.shape[0] > 60000:
             rng = np.random.RandomState(42)
@@ -134,8 +132,8 @@ class OOFWeightedConsensusEngine:
         return instance
 
 
-class EpistemicUncertaintyDamper:
-    """Damp confidence when the 10 engines disagree."""
+class VarianceDamper:
+
 
     def __init__(self, lam=0.5):
         self.lam = float(lam)
@@ -168,7 +166,7 @@ class EpistemicUncertaintyDamper:
 
 
 class WithinVideoRankCalibrator:
-    """Per-engine within-video percentile ranks and z-scores."""
+
 
     def transform(self, engines, vision):
         engines = np.asarray(engines, dtype=np.float64)
@@ -188,7 +186,7 @@ class WithinVideoRankCalibrator:
 
 
 class MultiHorizonDerivativeEngine:
-    """3/7/15/31 s trajectories, velocity, acceleration and dwell counters."""
+
 
     def transform(self, probability):
         values = np.asarray(probability, dtype=np.float64).reshape(-1)

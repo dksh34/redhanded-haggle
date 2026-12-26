@@ -1,5 +1,3 @@
-"""Sub-engines 19-20: probability calibration and semi-Markov Viterbi."""
-
 import numpy as np
 from numba import njit
 from scipy.signal import savgol_filter
@@ -15,7 +13,7 @@ def _sigmoid(values):
 
 
 def make_logistic_regression(alpha=1.0, **kwargs):
-    """Build LogisticRegression compatible with sklearn <1.10 (C) and >=1.10 (alpha)."""
+
     import inspect
     from sklearn.linear_model import LogisticRegression
 
@@ -28,7 +26,7 @@ def make_logistic_regression(alpha=1.0, **kwargs):
 
 
 class ProbabilityCalibrator:
-    """Out-of-fold temperature (Platt) / isotonic probability calibration."""
+
 
     def __init__(self, seed=42):
         self.seed = int(seed)
@@ -132,7 +130,7 @@ def savgol_smooth(probability, window=7, poly=2):
 
 
 def hysteresis_smooth(probability, high, low):
-    """Edge-preserving hysteresis filter over a smoothed probability stream."""
+
     values = np.asarray(probability, dtype=np.float64).reshape(-1)
     low = float(low)
     high = float(max(high, low + 0.05))
@@ -159,7 +157,7 @@ def semi_markov_viterbi(
     min_len,
     duration,
 ):
-    """Semi-Markov segment Viterbi with duration prior and hysteresis."""
+
     steps = probabilities.shape[0]
     if steps == 0:
         return np.zeros((0, 2), dtype=np.float64)
@@ -175,7 +173,7 @@ def semi_markov_viterbi(
     prefix_p = np.zeros(steps + 1, dtype=np.float64)
     for index in range(steps):
         prefix_p[index + 1] = prefix_p[index] + log_p[index]
-    # First index where a low-threshold break stops a slacking segment.
+
     first_low = np.full(steps + 1, steps, dtype=np.int64)
     next_break = steps
     for index in range(steps - 1, -1, -1):
@@ -201,7 +199,7 @@ def semi_markov_viterbi(
             continue
         end = index
         limit = first_low[0] if first_low[0] < end else end
-        # Try every valid segment start with length >= min_len.
+
         for start in range(0, index - min_len + 1):
             length = index - start
             if start > 0:
@@ -267,7 +265,7 @@ def semi_markov_viterbi(
 
 
 def snap_boundaries(segments, probabilities, duration, radius=1):
-    """Snap each boundary by up to +/-1 s to the strongest local change point."""
+
     values = np.asarray(probabilities, dtype=np.float64).reshape(-1)
     steps = values.shape[0]
     duration = float(duration)
@@ -299,7 +297,7 @@ def snap_boundaries(segments, probabilities, duration, radius=1):
 
 
 def moving_average_smooth(probability, window=3):
-    """Centered moving average with edge replication (no boundary drop)."""
+
     values = np.asarray(probability, dtype=np.float64).reshape(-1)
     steps = values.shape[0]
     window = int(window)
@@ -317,7 +315,7 @@ def moving_average_smooth(probability, window=3):
 def _simple_video_score(
     probabilities, duration, threshold, min_len, smooth_window, starts, ends
 ):
-    """Match decode_threshold and return (overlap, predicted_length)."""
+
     steps = probabilities.shape[0]
     if steps == 0:
         return 0.0, 0.0
@@ -337,7 +335,7 @@ def _simple_video_score(
     predicted = 0.0
     index = 0
     while index < limit:
-        # Centred mean with edge replication, matching moving_average_smooth.
+
         total = 0.0
         count = 0
         start_index = index - half
@@ -404,7 +402,7 @@ def simple_score_grid(
     minlen_grid,
     smooth_grid,
 ):
-    """Competition F1 grid for the deployed simple threshold decoder."""
+
     shape = (
         gate_grid.shape[0],
         threshold_grid.shape[0],
@@ -457,7 +455,7 @@ def simple_score_grid(
 
 def decode_threshold(probability, duration, threshold=0.10, min_len=2,
                      smooth_window=3):
-    """Simple, stable decoder: smooth and threshold calibrated probabilities."""
+
     values = moving_average_smooth(probability, smooth_window).astype(
         np.float64
     )
@@ -495,7 +493,7 @@ def decode_semi_markov(
     smooth=True,
     snap=True,
 ):
-    """Wrapper with hysteresis gap enforcement and boundary snapping."""
+
     values = np.asarray(probability, dtype=np.float64).reshape(-1)
     if values.shape[0] == 0:
         return []

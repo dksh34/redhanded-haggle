@@ -1,12 +1,3 @@
-"""Ten diverse engines with cross-engine amplification and Viterbi decoding.
-
-Nine tabular engines share the same stacked rows (visual/temporal features plus
-the neural probability stream).  The tenth engine is the custom
-ScreenNet + TemporalFlowNet vision net.  Their per-second probabilities are
-cross-amplified into consensus meta-features and combined by a level-2
-meta-amplifier that is trained strictly out-of-fold.
-"""
-
 import time
 
 import lightgbm as lgb
@@ -24,7 +15,7 @@ from sklearn.preprocessing import QuantileTransformer, RobustScaler
 
 
 def _make_logistic_regression(alpha=1.0, **kwargs):
-    """Build LogisticRegression compatible with sklearn <1.10 (C) and >=1.10 (alpha)."""
+
     import inspect
 
     params = inspect.signature(LogisticRegression.__init__).parameters
@@ -38,7 +29,7 @@ try:
     from xgboost import XGBClassifier
 
     HAS_XGBOOST = True
-except Exception:  # pragma: no cover - optional dependency
+except Exception:
     XGBClassifier = None
     HAS_XGBOOST = False
 
@@ -46,12 +37,12 @@ try:
     from catboost import CatBoostClassifier
 
     HAS_CATBOOST = True
-except Exception:  # pragma: no cover - optional dependency
+except Exception:
     CatBoostClassifier = None
     HAS_CATBOOST = False
 
 def __getattr__(name):
-    """Lazy legacy aliases for pickled training checkpoints only."""
+
     if name in (
         "VisionSequenceEngine",
         "ResTabNet",
@@ -93,7 +84,7 @@ CONSENSUS_COLS = [
 
 
 def scaled_input_pipeline():
-    """Robust scaling then a normal quantile transform, fitted per fold."""
+
     return Pipeline(
         [
             ("robust", RobustScaler(quantile_range=(5.0, 95.0))),
@@ -111,7 +102,7 @@ def scaled_input_pipeline():
 
 
 class CalibratedLinearEngine:
-    """Robust + quantile scaling with an inner sweep over the L2 strength."""
+
 
     def __init__(self, c_values=(0.05, 0.2, 1.0), seed=42):
         self.c_values = tuple(c_values)
@@ -169,7 +160,7 @@ class CalibratedLinearEngine:
 
 
 def make_engines(seed=42, threads=6):
-    """Build the nine tabular engines in a fixed order."""
+
     engines = {}
     engines["lgbm"] = lgb.LGBMClassifier(
         objective="binary",
@@ -282,7 +273,7 @@ def make_engines(seed=42, threads=6):
 
 
 class EngineBank:
-    """Fits and scores the nine tabular engines as one aligned unit."""
+
 
     def __init__(self, seed=42, threads=6, verbose=True):
         self.seed = seed
@@ -330,7 +321,7 @@ def rolling_mean(values, window):
 
 
 def rolling_within(values, window, offsets):
-    """Centred rolling mean that never crosses a video boundary."""
+
     values = np.asarray(values, dtype=np.float64)
     result = np.zeros(values.shape[0], dtype=np.float64)
     for index in range(len(offsets) - 1):
@@ -342,7 +333,7 @@ def rolling_within(values, window, offsets):
 
 
 def video_rank(values, offsets):
-    """Percentile rank inside each video, so scale differences cannot bias."""
+
     values = np.asarray(values, dtype=np.float64)
     result = np.zeros(values.shape[0], dtype=np.float64)
     for index in range(len(offsets) - 1):
@@ -359,7 +350,7 @@ def video_rank(values, offsets):
 
 
 def engine_weights(probabilities, labels):
-    """Weight engines by their out-of-fold ranking skill."""
+
     probabilities = np.asarray(probabilities, dtype=np.float64)
     labels = np.asarray(labels, dtype=np.int64)
     weights = []
@@ -374,7 +365,7 @@ def engine_weights(probabilities, labels):
 
 
 def consensus_features(probabilities, vision, weights, offsets):
-    """Cross-engine amplification: what the ten engines agree and disagree on."""
+
     probabilities = np.asarray(probabilities, dtype=np.float64)
     vision = np.asarray(vision, dtype=np.float64).reshape(-1)
     weights = np.asarray(weights, dtype=np.float64)
@@ -415,7 +406,7 @@ def meta_matrix(probabilities, vision, weights, offsets, ranks=True):
 
 
 class MetaAmplifier:
-    """Regularised level-2 blend of a linear and a shallow boosted model."""
+
 
     def __init__(self, seed=42, threads=6, blend=0.15, estimators=700,
                  leaves=63, min_child_samples=40, learning_rate=0.05,
@@ -470,7 +461,7 @@ class MetaAmplifier:
 
 
 def engine_report(probabilities, labels, names=None):
-    """Per-engine AUC and mean probability as a small table."""
+
     names = names or TABULAR_ENGINE_NAMES
     report = []
     for column, name in enumerate(names):

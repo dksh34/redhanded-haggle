@@ -1,12 +1,3 @@
-"""Pure NumPy / JSON / native-booster model serialization.
-
-Tree boosters are stored in their own native text/JSON/CBM formats.  Vision
-nets, residual MLPs, scalers and linear heads are stored as NumPy arrays in a
-single compressed ``redhanded_weights.npz``.  No pickle is used at inference,
-so models load across NumPy / pandas / scikit-learn versions, and ``torch`` is
-never imported.
-"""
-
 import json
 import os
 
@@ -48,13 +39,8 @@ def sanitize_key(prefix, name):
     return _sanitize(prefix, name)
 
 
-# ---------------------------------------------------------------------------
-# Scaler pipelines (RobustScaler + QuantileTransformer normal).
-# ---------------------------------------------------------------------------
-
-
 def export_scaler(scaler, prefix, arrays):
-    """Export a fitted scaled_input_pipeline into ``arrays``."""
+
     steps = dict(scaler.steps)
     robust = steps["robust"]
     quantile = steps["quantile"]
@@ -69,7 +55,7 @@ def export_scaler(scaler, prefix, arrays):
 
 
 def transform_scaler(rows, arrays, prefix="scaler"):
-    """Apply exported RobustScaler + normal QuantileTransformer with NumPy."""
+
     values = np.asarray(rows, dtype=np.float64)
     center = arrays[prefix + "__center"]
     scale = arrays[prefix + "__scale"]
@@ -100,13 +86,8 @@ def transform_scaler(rows, arrays, prefix="scaler"):
     return output.astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Sklearn tree ensembles (HistGradientBoosting, ExtraTrees, RandomForest).
-# ---------------------------------------------------------------------------
-
-
 def export_forest(forest, prefix, arrays):
-    """Flatten a fitted RandomForest / ExtraTrees classifier into arrays."""
+
     left_parts = []
     right_parts = []
     feature_parts = []
@@ -251,11 +232,6 @@ def _predict_histgb(rows, arrays, baseline, prefix):
     return _sigmoid(total).astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# VisionSequenceEngine pure NumPy forward pass.
-# ---------------------------------------------------------------------------
-
-
 def _conv1d_np(values, weight, bias, dilation=1):
     steps = values.shape[0]
     out_channels, _, kernel = weight.shape
@@ -357,11 +333,6 @@ def numpy_vision_logits(weights, prefix, inputs, dilations=(1, 2, 4, 8, 16)):
     )
 
 
-# ---------------------------------------------------------------------------
-# ResTabNet pure NumPy forward pass.
-# ---------------------------------------------------------------------------
-
-
 def _export_torch_weights(prefix, state, arrays):
     for name, value in state.items():
         if "num_batches_tracked" in name:
@@ -408,13 +379,8 @@ def _predict_linear(rows, weights, prefix="linear"):
     return _sigmoid(logits).astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Base ensemble artifact loader.
-# ---------------------------------------------------------------------------
-
-
 class BaseArtifacts:
-    """Loads and evaluates the exported 10-engine RedHanded base ensemble."""
+
 
     def __init__(self, weights_path, meta_path, boosters_dir):
         self.weights_path = weights_path

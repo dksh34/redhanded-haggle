@@ -1,11 +1,3 @@
-"""End-to-end training for the RedHanded 10-engine ensemble.
-
-5-fold person-grouped training of ScreenNet + TemporalFlowNet (engine 10),
-nine tabular engines (engines 1-9), a Stage 0 early-exit gate, and a level-2
-meta-amplifier.  Out-of-fold probabilities are cached so decoder tuning runs
-in about two seconds.
-"""
-
 import argparse
 import datetime
 import os
@@ -39,7 +31,6 @@ from engine.torch_models import VisionSequenceEngine
 from engine.router import build_gate, video_summary
 from engine.temporal_net import focal_loss, soft_temporal_dice
 from extract_features import (
-    EMBED_DIMS,
     EMBED_MODEL,
     FEATURE_COLS,
     build_embedder,
@@ -97,7 +88,7 @@ def load_data(cache_path, embed_path="embed_cache.pkl"):
     for video_id, video_frame in frame.groupby("video_id", sort=False):
         video_id = str(video_id)
         video_frame = video_frame.sort_values("second").reset_index(drop=True)
-        # Older caches may lack the 30 s / median-offset context columns.
+
         video_frame = enrich_context(video_frame.copy())
         embedding = embeddings.get(video_id)
         has_embed = embedding is not None
@@ -105,8 +96,8 @@ def load_data(cache_path, embed_path="embed_cache.pkl"):
         steps = len(video_frame)
         if has_embed:
             steps = min(steps, emb_steps)
-        # Long videos are scored on their first MAX_EVAL_STEPS seconds so the
-        # sequence models stay small in memory.
+
+
         steps = min(steps, MAX_EVAL_STEPS)
         if steps < 2:
             continue
@@ -155,7 +146,7 @@ def load_data(cache_path, embed_path="embed_cache.pkl"):
 
 
 def fit_pca(video_ids, data, components=24, max_videos=240, seed=42):
-    """Fold-fitted PCA over the visual embedding space."""
+
     from sklearn.decomposition import PCA
 
     usable = [v for v in video_ids if data[v].get("has_embed")]
@@ -180,7 +171,7 @@ def fit_pca(video_ids, data, components=24, max_videos=240, seed=42):
 
 
 def fit_scalar_norm(video_ids, data, max_videos=500, seed=42):
-    """Fold-fitted robust centre and scale for the scalar inputs."""
+
     rng = np.random.RandomState(seed)
     usable = [v for v in video_ids if data[v]["has_embed"]]
     if len(usable) > max_videos:
@@ -261,7 +252,7 @@ def neural_video_ids(video_ids, data):
 
 
 def neural_or_zeros(video_ids, data, probabilities):
-    """Vision probability per video; zeros where no embedding exists."""
+
     result = {}
     for video_id in video_ids:
         count = data[video_id]["labels"].shape[0]
@@ -272,7 +263,7 @@ def neural_or_zeros(video_ids, data, probabilities):
 
 
 def split_person_holdout(video_ids, data, fraction=0.15, seed=42):
-    """Split videos by person so calibration labels stay held out."""
+
     people = sorted(set(str(data[v]["person"]) for v in video_ids))
     if len(people) < 4:
         return list(video_ids), []
@@ -288,7 +279,7 @@ def split_person_holdout(video_ids, data, fraction=0.15, seed=42):
 
 
 def fit_vision_calibrator(engine, video_ids, data, pca, norm, max_videos=300, seed=42):
-    """Held-out Platt scaling on vision logits (pass held-out people)."""
+
     rng = np.random.RandomState(seed)
     usable = [v for v in video_ids if data[v]["has_embed"]]
     if len(usable) > max_videos:
@@ -397,7 +388,7 @@ def train_vision(train_ids, data, pca, epochs=12, seed=42, norm=None):
 def predict_vision(
     engines, video_ids, data, pca, batch_size=2, norm=None, calibrators=None
 ):
-    """Mean probability over every member of the vision ensemble."""
+
     key = neural_video_ids(list(video_ids), data)
     probabilities = {}
     if not key:
@@ -479,7 +470,7 @@ GRID_ARRAYS = (
 
 
 def save_oof(path, oof, data):
-    """Cache per-video engine matrices so tuning never retrains anything."""
+
     payload = {}
     for video_id, item in oof.items():
         payload[video_id] = {
@@ -498,7 +489,7 @@ def save_oof(path, oof, data):
 
 
 def oof_arrays(cached, video_ids, data):
-    """Flatten cached out-of-fold predictions into aligned numpy arrays."""
+
     offsets = [0]
     probabilities = []
     vision = []
@@ -538,7 +529,7 @@ def oof_arrays(cached, video_ids, data):
 
 
 def gate_skip_fractions(flat, gate_grid):
-    """Share of negative videos that Stage 0 skips at each gate threshold."""
+
     negatives = [not value for value in flat["has_positive"]]
     probabilities = np.asarray(flat["gate"], dtype=np.float64)[np.asarray(negatives)]
     if probabilities.shape[0] == 0:
@@ -550,7 +541,7 @@ def gate_skip_fractions(flat, gate_grid):
 
 
 def tune_flat(flat, label="ensemble", min_skip=0.5):
-    """Duration-weighted competition F1 over the decoder parameter grid."""
+
     started = time.time()
     scores = score_grid(
         flat["probabilities"],
@@ -634,7 +625,7 @@ def stack_rows(video_ids, data, vision):
 
 
 def fit_vision_models(train_ids, data, args, seed):
-    """Fit fold PCA/scaler and a vision engine with held-out calibration."""
+
     pca = fit_pca(train_ids, data, components=VISION_DIM, seed=seed)
     norm = fit_scalar_norm(train_ids, data, seed=seed)
     vision_fit_ids, vision_cal_ids = split_person_holdout(
@@ -651,7 +642,7 @@ def fit_vision_models(train_ids, data, args, seed):
 
 def fit_tabular_bank(train_ids, data, pca, norm, engine, calibrator, seed,
                      threads, zero_vision=False):
-    """Train the nine tabular engines and the Stage 0 gate."""
+
     if zero_vision:
         neural_train = {
             video_id: np.zeros(
@@ -681,7 +672,7 @@ def fit_tabular_bank(train_ids, data, pca, norm, engine, calibrator, seed,
 
 def predict_base_map(bank, engine, calibrator, pca, norm, gate, video_ids,
                      data, zero_vision=False):
-    """Base-engine predictions and gate probabilities for video_ids."""
+
     if zero_vision:
         neural = {
             video_id: np.zeros(
@@ -712,7 +703,7 @@ def predict_base_map(bank, engine, calibrator, pca, norm, gate, video_ids,
 
 
 def flat_from_predictions(video_ids, data, predictions):
-    """Pack per-video base predictions into the flat meta format."""
+
     offsets = [0]
     probability_parts = []
     vision_parts = []
@@ -754,7 +745,7 @@ def flat_from_predictions(video_ids, data, predictions):
 
 
 def nested_fold_meta(train_ids, valid_ids, data, args, seed, outer_preds):
-    """Meta predictions on outer-valid videos from inner-only base OOF."""
+
     train_people = sorted(set(str(data[v]["person"]) for v in train_ids))
     if len(train_people) < 4:
         return {}
@@ -1101,7 +1092,7 @@ def train(args):
 
 
 def refresh(args):
-    """Retrain only the meta-amplifier and decoder tuning from the OOF cache."""
+
     started = time.time()
     data = load_data(args.cache, args.embed_cache)
     video_ids = sorted(data)
@@ -1229,7 +1220,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--refresh-meta",
         action="store_true",
-        help="Retrain only the meta-amplifier from the cached OOF predictions",
+        help="Retrain only the meta model from cached OOF predictions",
     )
     parser.add_argument(
         "--skip-handy",

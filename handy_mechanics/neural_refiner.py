@@ -1,9 +1,3 @@
-"""Sub-engine 15-16: pure NumPy DilatedSwiGLU TCN + BiGRU refiner.
-
-Torch training classes live in ``handy_mechanics.torch_refiner`` so this
-module never imports torch.
-"""
-
 import numpy as np
 
 
@@ -17,7 +11,7 @@ def _rms_norm(values, weight, eps=1e-6):
 
 
 def _conv1d(values, weight, bias, dilation=1):
-    """Conv1d over [T, C] matching torch weight layout [out, in, k]."""
+
     steps = values.shape[0]
     out_channels, _, kernel = weight.shape
     padding = dilation * (kernel - 1) // 2
@@ -38,7 +32,7 @@ def _conv1d(values, weight, bias, dilation=1):
 
 
 def _gru_forward(values, weights, suffix="", reverse=False):
-    """Single-direction GRU matching PyTorch's gate order and math."""
+
     raw_hh = weights["gru.weight_hh_l0" + suffix]
     hidden = raw_hh.shape[1]
     w_ih = weights["gru.weight_ih_l0" + suffix].T.astype(np.float32)
@@ -65,11 +59,7 @@ def _gru_forward(values, weights, suffix="", reverse=False):
 
 
 def numpy_refiner_forward(weights, inputs, dilations=(1, 2, 4, 8)):
-    """Run the refiner forward pass with NumPy only.
 
-    ``weights`` is the flat state-dict mapping from ``refiner_state_dict``.
-    Returns ``(frame_probability, gate_probability)``.
-    """
     values = np.asarray(inputs, dtype=np.float32)
     if values.ndim == 1:
         values = values.reshape(1, -1)

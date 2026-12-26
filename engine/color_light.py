@@ -1,5 +1,3 @@
-"""App-agnostic behavioral and color/light frame features."""
-
 import cv2
 import numpy
 
@@ -123,7 +121,7 @@ def frame_features(rgb_frames):
     motion = matrix[:, motion_index] if rows else numpy.zeros(0)
     burst_10 = rolling_burstiness(motion, 10)
     burst_30 = rolling_burstiness(motion, 30)
-    # Keep the centred-motion definition used by the saved feature cache.
+
     static_pause = consecutive_static_pause(motion, motion_threshold=0.01)
 
     for index, row in enumerate(rows):
@@ -136,11 +134,7 @@ def frame_features(rgb_frames):
 
 
 def add_temporal_context(rows):
-    """Rolling 5 s / 15 s / 30 s context from causal windows.
 
-    Brightness, saturation and their bursts are expressed as within-video
-    offsets from their median, so absolute screen levels cannot bias the model.
-    """
     if not rows:
         return rows
     for key in CONTEXT_BASE:

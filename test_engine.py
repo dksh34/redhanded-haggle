@@ -299,11 +299,11 @@ def test_logistic_regression_sklearn_compat():
         make_logistic_regression,
     )
 
-    # Current environment (sklearn >=1.10 or <1.10)
+
     model = make_logistic_regression(alpha=2.0, max_iter=200, solver="lbfgs")
     assert model is not None
 
-    # Simulate pre-1.10 sklearn where LogisticRegression only accepts C (no alpha)
+
     original_cls = sklearn.linear_model.LogisticRegression
 
     class LegacyLogisticRegression:

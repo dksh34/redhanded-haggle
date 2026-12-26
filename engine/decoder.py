@@ -1,5 +1,3 @@
-"""Numba-compiled hysteresis Viterbi decoder."""
-
 import numpy as np
 from numba import njit
 
@@ -15,12 +13,7 @@ def viterbi_decode(
     min_len,
     duration,
 ):
-    """Binary Viterbi with entry/exit hysteresis and a switch cost.
 
-    State 1 can only be entered above ``high_thresh`` and is kept only while
-    the probability stays above ``low_thresh``.  Runs shorter than ``min_len``
-    are discarded.
-    """
     steps = probabilities.shape[0]
     if steps == 0:
         return np.zeros((0, 2), dtype=np.float64)
@@ -137,7 +130,7 @@ def score_grid(
     switch_grid,
     minlen_grid,
 ):
-    """Duration-weighted competition F1 for every parameter combination."""
+
     shape = (
         gate_grid.shape[0],
         high_grid.shape[0],
@@ -153,7 +146,7 @@ def score_grid(
             high = high_grid[b]
             for c in range(shape[2]):
                 low = low_grid[c]
-                # Hysteresis needs a gap: entering must be harder than staying.
+
                 if high < low + 0.05:
                     continue
                 for d in range(shape[3]):
@@ -198,7 +191,7 @@ def score_grid(
 
 
 def decode_segments(probabilities, params, duration):
-    """Python wrapper: parameters are ``(high, low, switch_cost, min_len)``."""
+
     array = np.ascontiguousarray(np.asarray(probabilities, dtype=np.float64))
     if array.shape[0] == 0:
         return []

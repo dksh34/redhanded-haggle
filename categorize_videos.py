@@ -1,15 +1,3 @@
-"""Categorize training videos and train a video-level category model.
-
-Categories are based on the share of the video labeled as slacking:
-
-- good: no slacking segment
-- good_half_bad: some slacking, at most 50% of the duration
-- bad: slacking covers more than 50% of the duration
-
-The classifier is a separate video-level model. It does not change the
-temporal segmentation predictor.
-"""
-
 import argparse
 import json
 import os
@@ -31,7 +19,7 @@ HALF_BAD_LIMIT = 0.5
 
 
 def category_for_record(record):
-    """Return (category, slack_seconds, slack_fraction) for one metadata row."""
+
     duration = float(record.get("duration") or 0.0)
     segments = record.get("segments") or []
     slack_seconds = 0.0
@@ -80,7 +68,7 @@ def build_category_table(metadata_path, extracted_ids=None):
 
 
 def select_reference_videos(category_table, metadata_path=None, per_category=10):
-    """Pick deterministic reference videos across each category."""
+
     records = {}
     if metadata_path and os.path.isfile(metadata_path):
         with open(metadata_path, "r") as handle:
@@ -136,7 +124,7 @@ def _longest_true_run(mask):
 
 
 def extra_video_features(group, duration):
-    """Activity-shape features that separate good and partially bad videos."""
+
     motion = group["motion"].to_numpy(dtype=np.float32)
     motion = np.nan_to_num(motion, nan=0.0, posinf=0.0, neginf=0.0)
     steps = max(int(motion.shape[0]), 1)
@@ -190,7 +178,7 @@ def extra_video_features(group, duration):
 
 
 def video_category_features(group, duration=None):
-    """Build one feature vector for one video frame table."""
+
     group = group.sort_values("second").reset_index(drop=True)
     try:
         group = enrich_context(group.copy())
@@ -239,7 +227,7 @@ def video_category_features(group, duration=None):
 
 
 def video_feature_matrix(cache_path, video_ids):
-    """Build one feature vector per video from the per-second feature cache."""
+
     frame = pd.read_pickle(cache_path)
     wanted = set(str(video_id) for video_id in video_ids)
     rows = []
@@ -312,7 +300,7 @@ def category_metrics(labels, probabilities):
 
 
 def fit_good_calibrator(labels, probabilities):
-    """Platt-calibrate the good-vs-rest probability for gating."""
+
     from handy_mechanics.decoding import make_logistic_regression
 
     good = (np.asarray(labels) == 0).astype(np.int32)
@@ -341,7 +329,7 @@ def train_category_model(
     max_trees=1000,
     seeds=(42, 1, 2),
 ):
-    """Train a 3-class model with person-grouped CV and macro-F1 selection."""
+
     import lightgbm as lgb
     from sklearn.model_selection import GroupKFold
 

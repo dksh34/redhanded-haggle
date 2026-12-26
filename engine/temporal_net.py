@@ -1,12 +1,10 @@
-"""Custom temporal flow network."""
-
 try:
     import torch
     from torch import nn
     import torch.nn.functional as F
 
     HAS_TORCH = True
-except Exception:  # pragma: no cover - optional at inference
+except Exception:
     torch = None
     nn = None
     F = None

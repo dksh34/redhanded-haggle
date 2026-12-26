@@ -1,5 +1,3 @@
-"""Custom from-scratch UI layout encoder."""
-
 import torch
 from torch import nn
 
