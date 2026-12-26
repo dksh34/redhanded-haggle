@@ -189,7 +189,7 @@ curve is useful at a larger weight, and a Platt/isotonic calibrator fitted on
 held-person validation curves aligns its scale better with the calibrated
 Handy curve. `predict.py` now fits that calibrator on the held-person
 validation split and maps the validation F1 to alpha in 0.32-0.48 (default
-0.35). The base meta-amplifier and binary category variants were also tested
+0.35). The base meta model and binary category variants were also tested
 and rejected: the base meta gain was in-sample leakage, and binary good-vs-rest
 category models scored below the current 3-class calibrated `p_good`.
 
@@ -213,7 +213,7 @@ The deployed `category_meta.json` merge floor is now 0.40.
 ### HandyMechanics meta capacity retrain
 
 The HandyMechanics fold meta boosters were retrained with 700 trees instead of
-350, keeping the same fold split, sub-engines, and calibration. Honest
+350, keeping the same fold split, fold components, and calibration. Honest
 HandyMechanics CV changed from tune 0.4691 / report 0.4059 to tune 0.4744 /
 report 0.4161. On the full-path CLIP simulation (category floor 0.40, decoder
 threshold 0.10, minimum length 3), all-video F1 changed from 0.4771 to 0.4790
@@ -261,13 +261,13 @@ bottlenecks in the deployed pipeline:
 | Deployed baseline (CLIP v1, cat after blend, a=0.40, floor=0.40) | 0.4801 | 0.4845 | 0.4397 |
 | CLIP v1 + cat before blend (a=0.50, floor=0.30) | 0.4837 | 0.4882 | 0.4413 |
 | CLIP v2 + cat before blend (a=0.50, floor=0.30, hidden 0.7060) | 0.4878 | 0.4920 | 0.4496 |
-| **CLIP v2 + cat after blend (a=0.45, floor=0.40, kept)** | **0.4870** | **0.4915** | **0.4463** |
+| **CLIP v2 + cat after blend (a=0.45, floor=0.40, hidden 0.7169, kept)** | **0.4870** | **0.4915** | **0.4463** |
 
 Server ablation (`9482103` = `0.7061`, `a921b31` = `0.7060`): moving the
 photometric category gate before the CLIP blend increased negative-video false
 positives by +30.5% (`1386s -> 1809s`), cancelling the `CLIP v2` gain on the
 hidden test set. Restoring `apply_category_scale()` after the CLIP blend
-(`floor=0.40`, `_CLIP_ALPHA` in `0.32–0.48`) while keeping `CLIP v2` strictly
+(`floor=0.40`, `_CLIP_ALPHA` in `0.32-0.48`) while keeping `CLIP v2` strictly
 dominates `9482103` across ALL (`0.4870`), TUNE (`0.4915`), REPORT (`0.4463`),
 POS (`0.5154`), HIGH (`0.7159`), and negative-video FP (`1340s` vs `1386s`).
 Adding `XGBClassifier` (`tree_method="hist"`) alongside LightGBM in CLIP v2

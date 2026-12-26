@@ -1,5 +1,3 @@
-"""Sub-engines 17-18: real-time online auto-learning and test-time cal."""
-
 import numpy as np
 
 from engine.decoder import viterbi_decode
@@ -15,7 +13,7 @@ def _segments_from_probability(probability, duration):
 
 
 class OnlineAutoLearner:
-    """Video-by-video online SGD update weighted by duration and F1 error."""
+
 
     def __init__(self, feature_dim, seed=42, alpha=1e-4):
         from sklearn.linear_model import SGDClassifier
@@ -53,7 +51,7 @@ class OnlineAutoLearner:
         return self.model.predict_proba(rows)[:, index].astype(np.float32)
 
     def step(self, features, labels, duration, truth):
-        """Predict first, score, then update the model with this video."""
+
         features = np.asarray(features, dtype=np.float32)
         labels = np.asarray(labels, dtype=np.float32)
         if features.shape[0] == 0 or labels.shape[0] == 0:
@@ -72,7 +70,7 @@ class OnlineAutoLearner:
         self.videos_seen += 1
         if self.videos_seen % 500 == 0:
             self._log_checkpoint()
-        # Weight rows by video duration and recent error.
+
         video_weight = min(max(float(duration) / 60.0, 0.5), 3.0)
         row_weight = video_weight * (1.0 + 1.5 * error)
         weights = np.full(steps, row_weight, dtype=np.float32)
@@ -112,7 +110,7 @@ class OnlineAutoLearner:
 
 
 class TestTimeSelfCalibrator:
-    """Fast label-free calibration using per-video crossref margin shifts."""
+
 
     def __init__(self, alpha=0.12):
         self.alpha = float(alpha)

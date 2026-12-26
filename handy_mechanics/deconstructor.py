@@ -1,5 +1,3 @@
-"""Sub-engines 1-4: structural track decomposition and canonical remake."""
-
 import numpy as np
 
 from extract_features import FEATURE_COLS
@@ -46,7 +44,7 @@ _KINEMATIC_IDX = [i for i in range(len(FEATURE_COLS)) if i not in _SPATIAL_IDX +
 
 
 def _rows_3(values):
-    """Edge-padded 3-point stack for a 2-D matrix."""
+
     if values.shape[0] == 0:
         return values
     first = np.vstack([values[:1], values, values[-1:]])
@@ -54,7 +52,7 @@ def _rows_3(values):
 
 
 def median_filter_3(values):
-    """3-point running median denoise along the time axis."""
+
     values = np.asarray(values, dtype=np.float32)
     if values.shape[0] < 3:
         return values.copy()
@@ -63,7 +61,7 @@ def median_filter_3(values):
 
 
 class StructuralTrackDecomposer:
-    """Split each video into spatial, photometric, kinematic and engine tracks."""
+
 
     def decompose(self, features, engine_stream=None):
         features = np.asarray(features, dtype=np.float32)
@@ -85,7 +83,7 @@ class StructuralTrackDecomposer:
         return tracks
 
     def summary_features(self, tracks):
-        """Compact 4 x 4 statistics for every track."""
+
         rows = []
         for key in (
             "spatial_geometry",
@@ -109,7 +107,7 @@ class StructuralTrackDecomposer:
 
 
 class CanonicalWorkspaceRemaker:
-    """Per-video median/IQR remaker that makes unseen apps look familiar."""
+
 
     def __init__(self, clip=20.0, jitter=3):
         self.clip = float(clip)

@@ -1,5 +1,3 @@
-"""Torch-only refiner training classes (never imported by predict.py)."""
-
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -39,7 +37,7 @@ class DilatedSwiGLUBlock(nn.Module):
 
 
 class DilatedSwiGLUTCNRefiner(nn.Module):
-    """4-stage dilated SwiGLU conv + BiGRU + frame and video-gate heads."""
+
 
     def __init__(self, input_dim, hidden=80, gru_hidden=40, dropout=0.1,
                  dilations=(1, 2, 4, 8)):
@@ -87,7 +85,7 @@ class DilatedSwiGLUTCNRefiner(nn.Module):
 
 
 class ExactF1SurrogateLoss(nn.Module):
-    """Focal BCE + differentiable soft duration-weighted F1 + TV penalty."""
+
 
     def __init__(self, gamma=2.0, focal_weight=1.0, dice_weight=1.0,
                  tv_weight=0.15):

@@ -1,16 +1,8 @@
-"""Fast stratified feature extraction for the Caught Slacking challenge.
-
-One frame per second is streamed in memory (see ``engine/stream.py``), reduced
-to cheap photometric / behavioral features, and cached per second.  Screen
-thumbnails are cached separately for the neural experts.
-"""
-
 import argparse
 import json
 import os
 import pickle
 import random
-import sys
 import threading
 import time
 from collections import OrderedDict
@@ -73,7 +65,7 @@ INTERACTION_COLS = [
 
 
 def add_interactions(frame):
-    """Domain ratios and products that linear models cannot build alone."""
+
     vibrant_ratio = frame["vibrant_fraction"].astype(np.float32) / (
         frame["saturation_mean"].astype(np.float32) / 255.0 + 1e-3
     )
@@ -114,7 +106,7 @@ SCREEN_BUDGET_MB = 400
 
 
 def download_video(url, dest, timeout=120, retries=2):
-    """Download a JSON-batch video to ``dest`` unless it already exists."""
+
     import requests
 
     if os.path.exists(dest) and os.path.getsize(dest) > 1024:
@@ -154,7 +146,7 @@ def safe_duration(record):
 
 
 def label_second_fraction(segments, second, duration):
-    """Fraction of [second, second + 1) covered by clamped truth segments."""
+
     start_of_second = float(second)
     end_of_second = start_of_second + 1.0
     covered = 0.0
@@ -170,7 +162,7 @@ def label_second_fraction(segments, second, duration):
 
 
 def label_second(segments, second, duration):
-    """1 when the [second, second + 1) bucket overlaps a clamped segment."""
+
     return 1 if label_second_fraction(segments, second, duration) > 0.0 else 0
 
 
@@ -283,7 +275,7 @@ STACK_EXTRA_COLS = ["neural_prob", "neural_roll3", "neural_roll9"]
 
 
 def neural_roll(probabilities):
-    """3 s and 9 s centered rolling means of a per-second probability."""
+
     series = pd.Series(np.asarray(probabilities, dtype=np.float64))
     roll3 = series.rolling(3, center=True, min_periods=1).mean().to_numpy()
     roll9 = series.rolling(9, center=True, min_periods=1).mean().to_numpy()
@@ -291,7 +283,7 @@ def neural_roll(probabilities):
 
 
 def stack_matrix(tabular, neural_probabilities):
-    """Tabular rows plus the neural stream and its rolling context."""
+
     rows = np.asarray(tabular, dtype=np.float32)
     neural = np.asarray(neural_probabilities, dtype=np.float32).reshape(-1)
     rolls = neural_roll(neural)
@@ -301,7 +293,7 @@ def stack_matrix(tabular, neural_probabilities):
 
 
 def enrich_context(frame):
-    """Add the current context and interaction columns to an older cache."""
+
     missing = [name for name in FEATURE_COLS if name not in frame.columns]
     if not missing:
         return frame
@@ -319,7 +311,7 @@ def enrich_context(frame):
 
 
 def frame_table(rgb_frames, duration):
-    """Per-second light features for an array of RGB frames."""
+
     rows = frame_features(rgb_frames)
     frame_df = pd.DataFrame(rows)
 
@@ -333,7 +325,7 @@ def frame_table(rgb_frames, duration):
 
 
 def screen_tensor(thumbs):
-    """Expand [T, S, S, 3] thumbnails to a [T, 6, 96, 96] float tensor."""
+
     if thumbs.ndim == 4:
         layer = thumbs.astype(np.float32) / 255.0
     else:
@@ -352,7 +344,7 @@ def screen_tensor(thumbs):
 
 
 def build_embedder(pretrained=True):
-    """MobileNetV3-Small body with no classifier head (training only)."""
+
     import timm
     import torch
 
@@ -388,7 +380,7 @@ def _normalisation(model):
 
 
 def embed_frames(model, rgb_frames, batch_size=64):
-    """One visual embedding per second, computed in batches (training only)."""
+
     if rgb_frames.shape[0] == 0:
         return np.zeros((0, EMBED_DIMS), dtype=EMBED_DTYPE)
     import torch
@@ -416,7 +408,7 @@ def embed_frames(model, rgb_frames, batch_size=64):
 
 
 def embedding_context(embeddings):
-    """Cosine drift at 1, 3 and 7 seconds plus L2 velocity."""
+
     values = np.asarray(embeddings, dtype=np.float32)
     steps = values.shape[0]
     if steps == 0:
@@ -448,7 +440,7 @@ def _atomic_pickle(path, payload, is_frame=False):
 
 
 def video_features(rgb_frames, duration, embedder=None):
-    """Build the per-second feature table, thumbnails and embeddings."""
+
     if rgb_frames.shape[0] == 0:
         raise RuntimeError("No decoded frames")
     if duration is None or float(duration) <= 0:
@@ -485,7 +477,7 @@ def video_features(rgb_frames, duration, embedder=None):
 
 
 def _load_local_frames(videos_dir):
-    """Offline frame cache: ``{video_id: [T, 160, 160, 3] uint8}``."""
+
     cache_path = os.path.join(videos_dir, "redhanded_frames.pkl")
     if not os.path.exists(cache_path):
         return {}
@@ -568,7 +560,7 @@ def select_stratified_records(
     positives=DEFAULT_POSITIVES,
     seed=42,
 ):
-    """Cover every person and keep all positive videos up to ``positives``."""
+
     rng = random.Random(seed)
     by_person = OrderedDict()
     for record in records:
@@ -636,7 +628,7 @@ def select_stratified_records(
 def select_extension_records(
     records, cached_ids, extra_negatives=DEFAULT_EXTRA_NEGATIVES, seed=42
 ):
-    """Keep every cached video and add negatives to reach Haggle's prior."""
+
     selected = [r for r in records if str(r["id"]) in cached_ids]
     queues = OrderedDict()
     for record in records:
@@ -706,11 +698,11 @@ def build_features_cache(
     except Exception:
         cached_ids = set()
         print("WARNING: corrupt feature cache ignored", flush=True)
-    # With --extra-negatives, keep every ever-cached video AND the full
-    # stratified base set (the base cache may hold only a partial run).
+
+
     if extra_negatives > 0:
-        # Deterministic set: the stratified base plus a fixed negative
-        # extension. Re-running resumes the same set, never grows it.
+
+
         base = select_stratified_records(
             records, total=total, positives=positives
         )
@@ -742,8 +734,8 @@ def build_features_cache(
         print("WARNING: feature cache unreadable; rebuild from embeddings", flush=True)
         cached = pd.DataFrame()
         selected_ids = set(str(record["id"]) for record in selected)
-        # Rebuild feature rows is impossible without video bytes; reset so
-        # the run re-extracts every selected video into a clean cache.
+
+
         cached = pd.DataFrame()
     else:
         selected_ids = set(str(record["id"]) for record in selected)
@@ -752,8 +744,8 @@ def build_features_cache(
                 cached["video_id"].astype(str).isin(selected_ids)
             ].reset_index(drop=True)
     if not cached.empty and "second" in cached.columns:
-        # Older caches only have binary labels; add fractional labels so a
-        # resumed run can concatenate old and new rows safely.
+
+
         if (
             "label_fraction" not in cached.columns
             or bool(cached["label_fraction"].isna().any())
@@ -782,8 +774,7 @@ def build_features_cache(
     if refresh and os.path.exists(embed_path):
         embeddings = {}
 
-    # Keep cached feature rows even when embeddings lag; only embed-missing
-    # selected videos are queued, and each successful result adds its rows.
+
     selected_ids = set(str(record["id"]) for record in selected)
     processed = set(str(v) for v in embeddings) & selected_ids
     if not cached.empty:
@@ -823,7 +814,7 @@ def build_features_cache(
     )
 
     embed_lock = threading.Lock()
-    # Screen thumbnails are legacy; do not spend disk or CPU on them.
+
     screens = {}
     screen_bytes = 0
     def _guarded(record, worker_index):
@@ -909,7 +900,7 @@ def build_features_cache(
 
 
 def extract_video_features(path, duration=None, embedder=None):
-    """Inference-time features for one local video file."""
+
     frames = stream_1fps(path, duration=duration, size=(FRAME_SIZE, FRAME_SIZE))
     frame_df, thumbs, embeddings = video_features(
         frames, duration, embedder=embedder

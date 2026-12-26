@@ -1,8 +1,3 @@
-"""Deployment pipeline for the HandyMechanics 20 sub-engines.
-
-All sub-engines run with NumPy and native boosters.  Torch is not imported.
-"""
-
 import json
 import os
 
@@ -15,7 +10,7 @@ from handy_mechanics.deconstructor import (
 )
 from handy_mechanics.gold_crossref import GoldStandardCrossReferencer
 from handy_mechanics.kinematics import (
-    EpistemicUncertaintyDamper,
+    VarianceDamper,
     MultiHorizonDerivativeEngine,
     OOFWeightedConsensusEngine,
     WithinVideoRankCalibrator,
@@ -75,7 +70,7 @@ def _sanitize(name):
 
 
 class FoldComponents:
-    """One fold's fitted HandyMechanics sub-engines."""
+
 
     def __init__(self, fold_index, weights, meta):
         self.fold_index = int(fold_index)
@@ -83,14 +78,14 @@ class FoldComponents:
         self.meta = meta
         prefix = "handy_fold%d__" % self.fold_index
 
-        # Sub-engines 1-4: deconstructor + canonical remaker.
+
         self.deformer = StructuralTrackDecomposer()
         self.remaker = CanonicalWorkspaceRemaker(
             clip=float(meta.get("remaker_clip", 20.0)),
             jitter=int(meta.get("remaker_jitter", 3)),
         )
 
-        # Sub-engines 5-8: 10-gold-standard cross-referencer.
+
         gold_labels = np.asarray(weights[prefix + "gold__labels"], dtype=np.int32)
         canonical = np.asarray(weights[prefix + "gold__canonical"])
         projected = np.asarray(weights[prefix + "gold__proj"])
@@ -116,7 +111,7 @@ class FoldComponents:
         }
         self.gold = GoldStandardCrossReferencer.from_state_dict(state)
 
-        # Sub-engines 9-12: kinematics.
+
         self.consensus = OOFWeightedConsensusEngine.from_state_dict(
             {
                 "tab_weights": np.asarray(
@@ -133,13 +128,13 @@ class FoldComponents:
                 ),
             }
         )
-        self.damper = EpistemicUncertaintyDamper(
+        self.damper = VarianceDamper(
             lam=float(meta.get("damper_lam", 0.5))
         )
         self.rank_calibrator = WithinVideoRankCalibrator()
         self.derivative = MultiHorizonDerivativeEngine()
 
-        # Sub-engines 13-14: normal-work manifold.
+
         manifold_state = {
             "center": np.asarray(weights[prefix + "manifold__center"]),
             "scale": np.asarray(weights[prefix + "manifold__scale"]),
@@ -162,7 +157,7 @@ class FoldComponents:
         }
         self.manifold = NormalWorkManifold.from_state_dict(manifold_state)
 
-        # Sub-engines 15-16: pure NumPy refiner.
+
         weight_map = meta.get("refiner_weight_keys", {})
         self.refiner_weights = {
             name: np.asarray(weights[key], dtype=np.float32)
@@ -178,7 +173,7 @@ class FoldComponents:
             weights[prefix + "online__intercept"].reshape(-1)[0]
         )
 
-        # Sub-engine 18: test-time self-calibrator.
+
         self.ttc = TestTimeSelfCalibrator(alpha=float(meta.get("ttc_alpha", 0.12)))
 
         self.meta_weight = float(meta.get("meta_weight", 1.0))
@@ -309,7 +304,7 @@ class FoldComponents:
 
 
 class HandyMechanicsPipeline:
-    """Loads all five fold pipelines and decodes slacking intervals."""
+
 
     def __init__(self, base_dir):
         self.base_dir = base_dir
@@ -352,7 +347,7 @@ class HandyMechanicsPipeline:
                     if key.startswith(prefix + "refiner__")
                 },
             )
-            # Rebuild the exact name -> npz key mapping from stored metadata.
+
             if "refiner_weight_keys" in meta:
                 merged["refiner_weight_keys"] = meta["refiner_weight_keys"]
             components = FoldComponents(index, self.weights, merged)
@@ -380,7 +375,7 @@ class HandyMechanicsPipeline:
         return ProbabilityCalibrator.from_state_dict(loaded)
 
     def predict_probability(self, record):
-        """Mean calibrated probability across the five fold pipelines."""
+
         probabilities = []
         for components in self.folds:
             probabilities.append(components.probability(record))
@@ -428,7 +423,7 @@ class HandyMechanicsPipeline:
 
 def pack_fold_components(fold_index, components, arrays, meta_fold,
                          booster_filename, state_fn):
-    """Serialize one fold's fitted components into npz arrays + metadata."""
+
     prefix = "handy_fold%d__" % fold_index
     gold = components.gold
     labels = np.asarray(gold.labels, dtype=np.int32)

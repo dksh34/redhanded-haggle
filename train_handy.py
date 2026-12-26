@@ -1,17 +1,10 @@
-"""Train HandyMechanics on cached OOF predictions and export artifacts.
-
-Usage:
-    python train_handy.py
-    python train_handy.py --export-base   # also re-export from model.joblib/pt
-"""
-
 import argparse
 import os
 import time
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Train HandyMechanics sub-engines")
+    parser = argparse.ArgumentParser(description="Train 5-fold refinement stack")
     parser.add_argument("--base-dir", default=".")
     parser.add_argument(
         "--export-base",

@@ -1,11 +1,3 @@
-"""Train all five HandyMechanics folds from the cached base ensemble.
-
-Uses ``features_cache.pkl``, ``oof_cache.pkl`` and ``embed_cache.pkl`` plus
-the exported base artifacts.  Writes the fitted fold sub-engines, native
-LightGBM meta boosters, calibration state, and decoder settings back into
-``redhanded_weights.npz`` + ``redhanded_meta.json``.
-"""
-
 import datetime
 import json
 import os
@@ -15,15 +7,11 @@ import time
 import numpy as np
 import pandas as pd
 
-from engine.decoder import score_grid
 from engine.metrics import overlap
-from engine.native_models import load_base_artifacts
 from extract_features import FEATURE_COLS
 from handy_mechanics.decoding import (
     ProbabilityCalibrator,
     decode_semi_markov,
-    decode_threshold,
-    savgol_smooth,
     simple_score_grid,
 )
 from handy_mechanics.deconstructor import (
@@ -35,7 +23,7 @@ from handy_mechanics.gold_crossref import (
     embed_projection,
 )
 from handy_mechanics.kinematics import (
-    EpistemicUncertaintyDamper,
+    VarianceDamper,
     MultiHorizonDerivativeEngine,
     OOFWeightedConsensusEngine,
     WithinVideoRankCalibrator,
@@ -84,7 +72,7 @@ def _load_caches(base_dir):
 
 
 def build_records(base_dir=".", max_steps=MAX_EVAL_STEPS, zero_vision=False):
-    """Build per-video record dicts aligned with the OOF cache."""
+
     started = time.time()
     df, oof, embeddings = _load_caches(base_dir)
     projection = embed_projection()
@@ -276,7 +264,7 @@ def _runtime_components(
     components.remaker = CanonicalWorkspaceRemaker()
     components.gold = gold
     components.consensus = consensus
-    components.damper = EpistemicUncertaintyDamper(lam=0.5)
+    components.damper = VarianceDamper(lam=0.5)
     components.rank_calibrator = WithinVideoRankCalibrator()
     components.derivative = MultiHorizonDerivativeEngine()
     components.manifold = manifold
@@ -386,7 +374,7 @@ def _flat_decoder_arrays(records, video_ids, probabilities, gate_by_video,
 
 
 def _split_tune_report(records, video_ids, seed=42):
-    """Person-grouped tune/report split for honest decoder selection."""
+
     persons = sorted(set(str(records[v].get("person", "")) for v in video_ids))
     if len(persons) < 5:
         return list(video_ids), list(video_ids)
@@ -405,11 +393,7 @@ def _split_tune_report(records, video_ids, seed=42):
 
 def tune_decoder(records, video_ids, probabilities, labels_by_video,
                  gate_by_video, durations):
-    """Tune the simple decoder that actually runs at inference.
 
-    Parameters are selected on a tuning partition of people and reported on a
-    separate untouched partition of people.
-    """
     tune_ids, report_ids = _split_tune_report(records, video_ids, seed=42)
     tune_flat = _flat_decoder_arrays(
         records, tune_ids, probabilities, gate_by_video, durations
@@ -441,8 +425,8 @@ def tune_decoder(records, video_ids, probabilities, labels_by_video,
         np.asarray([best_smooth], dtype=np.float64),
     )
     best_report = float(report_scores[0, 0, 0, 0])
-    # Guard against OOF/threshold overfitting: keep the validated defaults when
-    # the tuned grid does not beat them on the untouched report partition.
+
+
     default_gate = 0.10
     default_threshold = 0.10
     default_min_len = 2
@@ -592,7 +576,7 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
             refiner_state,
         )
         print(
-            "  sub-engines fitted in %.1f s" % (time.time() - fold_started),
+            "  fold components fitted in %.1f s" % (time.time() - fold_started),
             flush=True,
         )
         feature_parts = []
@@ -644,9 +628,8 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
             oof_probability[video_id] = np.asarray(
                 components.booster.predict(features), dtype=np.float32
             ).reshape(-1)
-            # Hidden test files usually carry 512-d CLIP vectors, which the
-            # base vision engine cannot use, so deployed inference runs with
-            # zero vision features.  Mirror that path when tuning decoding.
+
+
             no_vision_record = dict(records[video_id])
             no_vision_record["vision"] = np.zeros_like(
                 records[video_id]["vision"]
@@ -696,7 +679,7 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
             flush=True,
         )
 
-    # Calibration on OOF probabilities.
+
     probability_parts = []
     label_parts = []
     labels_by_video = {}
@@ -761,7 +744,7 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
         durations,
     )
 
-    # Online auto-learner diagnostic curve over all OOF videos (1-2 min cap).
+
     online_started = time.time()
     online_learner = OnlineAutoLearner(feature_dim=76, seed=seed)
     for video_id in video_ids:
@@ -798,8 +781,8 @@ def train_handy(base_dir=".", seed=42, oof_out=None, zero_vision=False):
         "simple_threshold": float(tuned["simple_threshold"]),
         "simple_min_len": int(tuned["simple_min_len"]),
         "simple_smooth_window": int(tuned["simple_smooth_window"]),
-        # No-embeddings deployments run the base vision branch with zeros;
-        # keep the decoder calibrated for that input distribution too.
+
+
         "simple_threshold_no_vision": 0.10,
         "simple_min_len_no_vision": 2,
         "simple_smooth_window_no_vision": 3,

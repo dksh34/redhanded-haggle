@@ -1,8 +1,3 @@
-"""Sub-engines 13-14: normal-work manifold and bottleneck autoencoder.
-
-Pure NumPy implementation: inference never imports torch.
-"""
-
 import numpy as np
 
 from extract_features import FEATURE_COLS
@@ -15,7 +10,7 @@ MANIFOLD_COLS = [
 
 
 class ResidualBottleneckAutoencoder:
-    """Linear bottleneck autoencoder fitted in closed form with NumPy."""
+
 
     def __init__(self, input_dim=66, hidden=64, bottleneck=8):
         self.input_dim = int(input_dim)
@@ -39,7 +34,7 @@ class ResidualBottleneckAutoencoder:
             keep = min(self.bottleneck, vectors.shape[1])
             picked = order[:keep]
             components = vectors[:, picked].T.astype(np.float32)
-            # Pad if fewer components than bottleneck.
+
             if components.shape[0] < self.bottleneck:
                 pad = np.zeros(
                     (self.bottleneck - components.shape[0], self.input_dim),
@@ -78,7 +73,7 @@ class ResidualBottleneckAutoencoder:
 
 
 class NormalWorkManifold:
-    """Spherical 24-cluster prototypes plus a small bottleneck autoencoder."""
+
 
     def __init__(self, n_clusters=24, hidden=64, bottleneck=8, epochs=8,
                  seed=42, max_rows=30000):
@@ -139,7 +134,7 @@ class NormalWorkManifold:
             kmeans.fit(unit)
             centres = np.asarray(kmeans.cluster_centers_, dtype=np.float32)
         except Exception:
-            # Deterministic fallback: k-means++ style random unit prototypes.
+
             index = rng.choice(unit.shape[0], clusters, replace=False)
             centres = unit[index].astype(np.float32)
         self.prototypes = centres / np.maximum(

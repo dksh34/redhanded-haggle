@@ -1,10 +1,3 @@
-"""Polite, rate-limit-safe in-memory 1 FPS video streamer.
-
-The video is fetched with one HTTP GET into memory, then decoded with
-keyframe-only skipping.  This removes per-frame HTTP range seeking and most
-B/P-frame decode work without hammering the host.
-"""
-
 import io
 import os
 import random
@@ -23,7 +16,7 @@ RETRY_STATUSES = (429, 503)
 
 
 def build_session(pool_size=6):
-    """Session with a small connection pool that also sets a browser UA."""
+
     import requests
     from requests.adapters import HTTPAdapter
     from urllib3.util.retry import Retry
@@ -71,7 +64,7 @@ def is_url(source):
 
 
 def _backoff(attempt, response=None):
-    """Sleep 1s, 2s, 4s, 8s with jitter; honor a Retry-After header."""
+
     delay = BACKOFF_STEPS[min(attempt, len(BACKOFF_STEPS) - 1)]
     if response is not None:
         header = response.headers.get("Retry-After")
@@ -84,12 +77,7 @@ def _backoff(attempt, response=None):
 
 
 def fetch_bytes(source, session=None, timeout=DEFAULT_TIMEOUT, cache_path=None):
-    """Return the full compressed payload for a URL or a local path.
 
-    Rate limits (429/503) are retried with exponential jitter backoff.  When
-    ``cache_path`` is given, the payload is written to ``cache_path + ".part"``
-    and only renamed after it is complete, so a stopped run resumes cleanly.
-    """
     if not is_url(source):
         if cache_path and os.path.exists(cache_path):
             with open(cache_path, "rb") as handle:
@@ -142,7 +130,7 @@ def _video_stream(container):
 
 
 def _decode(container, size=96, keyframe_only=True):
-    """Decode frames as small RGB arrays with their timestamps."""
+
     stream = _video_stream(container)
     stream.thread_type = "AUTO"
     try:
@@ -178,7 +166,7 @@ def _decode(container, size=96, keyframe_only=True):
 
 
 def align_to_seconds(frames, stamps, duration):
-    """Hold each decoded frame onto an exact 1-second grid ``0 .. n-1``."""
+
     if frames.shape[0] == 0:
         return frames
 
@@ -208,7 +196,7 @@ def stream_1fps(
     timeout=DEFAULT_TIMEOUT,
     cache_path=None,
 ):
-    """Return decoded RGB frames on a 1-second grid as ``uint8 [T, H, W, 3]``."""
+
     width = int(size[0])
     height = int(size[1])
     payload = fetch_bytes(
@@ -242,7 +230,7 @@ def stream_frames(
     duration=None,
     cache_path=None,
 ):
-    """Backwards compatible wrapper returning ``(frames, timestamps)``."""
+
     frames = stream_1fps(
         source,
         duration=duration,

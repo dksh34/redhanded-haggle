@@ -1,5 +1,3 @@
-"""Sub-engines 5-8: 10 gold-standard reference videos and cross-referencing."""
-
 import numpy as np
 
 TEMPLATE_POINTS = 64
@@ -19,7 +17,7 @@ CROSSREF_COLS = [
 
 
 def embed_projection(input_dim=1024, out_dim=PROJ_DIM, seed=2024):
-    """Deterministic projection from vision embeddings to a compact signature."""
+
     rng = np.random.RandomState(seed)
     matrix = rng.randn(int(input_dim), int(out_dim)).astype(np.float32)
     matrix /= np.sqrt(float(input_dim))
@@ -36,7 +34,7 @@ def project_embeddings(embeddings, projection):
 
 
 def resample_matrix(matrix, points=TEMPLATE_POINTS):
-    """Linearly resample a (T, D) matrix to a fixed number of points."""
+
     matrix = np.asarray(matrix, dtype=np.float32)
     if matrix.ndim == 1:
         matrix = matrix.reshape(-1, 1)
@@ -79,7 +77,7 @@ def normalise_rows(matrix):
 
 
 def build_descriptor(record):
-    """Canonical scalars + projected embeddings + prob scalars."""
+
     canonical = np.asarray(record["canonical"], dtype=np.float32)
     steps = canonical.shape[0]
     projected = np.asarray(record.get("proj_embed"), dtype=np.float32)
@@ -87,7 +85,7 @@ def build_descriptor(record):
         pad = np.zeros((steps - projected.shape[0], projected.shape[1]), dtype=np.float32)
         projected = np.vstack([projected, pad])
     projected = projected[:steps]
-    # Keep embedding signature small relative to the scalar tracks.
+
     projected = projected / max(float(np.abs(projected).mean()), 1e-3) * 0.35
     vision = np.asarray(record.get("vision", np.zeros(steps)), dtype=np.float32).reshape(-1, 1)
     engine_mean = np.asarray(
@@ -110,7 +108,7 @@ def window_descriptor(descriptor, window=7, points=None):
 
 
 class GoldStandardCrossReferencer:
-    """Select 10 diverse gold videos and score every second against them."""
+
 
     def __init__(self, temperature=0.12):
         self.temperature = float(temperature)
@@ -148,7 +146,7 @@ class GoldStandardCrossReferencer:
                 slack_candidates.append((slack, video_id, summary))
         work = self._diverse_pick(work_candidates, n_work)
         slack = self._diverse_pick(slack_candidates, n_slack)
-        # Relax the purity filter if fewer than requested remain.
+
         if len(work) < n_work:
             extra = [
                 (0.0, video_id, self._video_signature(records[video_id]))
@@ -233,7 +231,7 @@ class GoldStandardCrossReferencer:
         return self
 
     def fit_from_records(self, records):
-        """Build templates from an already selected list of records."""
+
         self.templates = []
         self.labels = []
         for record in records:
@@ -266,9 +264,9 @@ class GoldStandardCrossReferencer:
             [np.asarray(item["windows"], dtype=np.float32) for item in self.templates],
             axis=0,
         )
-        # anchor_bank: (A, P, D), target_windows: (T, D)
+
         similarities = np.einsum("td,apd->tap", target_windows, anchor_bank)
-        best_per_anchor = similarities.max(axis=2)  # (T, A)
+        best_per_anchor = similarities.max(axis=2)
         labels = self.labels
         work_mask = labels == 0
         slack_mask = labels == 1
