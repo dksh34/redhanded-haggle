@@ -54,9 +54,9 @@ _EMBED_KEYS = None
 _WARNED_EMBED_DIM = False
 _CLIP_MODEL = None
 _CLIP_CHECKED = False
-_CLIP_ALPHA_DEFAULT = 0.35
-_CLIP_ALPHA_MIN = 0.32
-_CLIP_ALPHA_MAX = 0.48
+_CLIP_ALPHA_DEFAULT = 0.45
+_CLIP_ALPHA_MIN = 0.38
+_CLIP_ALPHA_MAX = 0.52
 _CATEGORY_MODEL = None
 _CATEGORY_META = None
 _CATEGORY_CHECKED = False
@@ -313,6 +313,14 @@ def _lag_cosine(unit, lag):
     return output
 
 
+def _fwd_cosine(unit, lag):
+    steps = unit.shape[0]
+    output = np.ones(steps, dtype=np.float32)
+    if steps > lag:
+        output[:-lag] = np.sum(unit[:-lag] * unit[lag:], axis=1)
+    return output
+
+
 def _lag_l2(unit, lag):
     steps = unit.shape[0]
     output = np.zeros(steps, dtype=np.float32)
@@ -321,13 +329,14 @@ def _lag_l2(unit, lag):
     return output
 
 
-def _clip_embedding_features(value, pca, components=16):
+def _clip_embedding_features(value, pca, components=16, duration=None):
     embeddings = np.asarray(value, dtype=np.float32)
     if embeddings.ndim == 1:
         embeddings = embeddings.reshape(1, -1)
     steps = embeddings.shape[0]
     if steps < 2:
         embeddings = np.repeat(embeddings, 2, axis=0)
+    n = embeddings.shape[0]
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-6
     unit = embeddings / norms
     feats = [np.log1p(norms[:, 0]).astype(np.float32)[:, None]]
@@ -335,6 +344,11 @@ def _clip_embedding_features(value, pca, components=16):
         feats.append(_lag_cosine(unit, lag)[:, None])
     for lag in (1, 3, 10):
         feats.append(_lag_l2(unit, lag)[:, None])
+    for lag in (1, 3, 10):
+        bwd = _lag_cosine(unit, lag)
+        fwd = _fwd_cosine(unit, lag)
+        feats.append(fwd[:, None])
+        feats.append((fwd - bwd)[:, None])
     cosine1 = _lag_cosine(unit, 1)
     distance1 = _lag_l2(unit, 1)
     for window in (3, 7, 15, 31):
@@ -348,6 +362,12 @@ def _clip_embedding_features(value, pca, components=16):
     distance_mean = np.linalg.norm(unit - mean_vec, axis=1).astype(np.float32)
     feats.append(cosine_mean[:, None])
     feats.append(distance_mean[:, None])
+    anchor_k = min(3, n)
+    anchor_vec = np.concatenate([unit[:anchor_k], unit[-anchor_k:]], axis=0).mean(axis=0)
+    anchor_vec = anchor_vec / (np.linalg.norm(anchor_vec) + 1e-6)
+    cos_anchor = (unit @ anchor_vec).astype(np.float32)
+    feats.append(cos_anchor[:, None])
+    feats.append(_rolling_stat(cos_anchor, 11, "mean")[:, None])
     for window in (5, 15):
         feats.append(_rolling_stat(cosine_mean, window, "mean")[:, None])
         feats.append(_rolling_stat(distance_mean, window, "mean")[:, None])
@@ -361,6 +381,22 @@ def _clip_embedding_features(value, pca, components=16):
         rank = np.argsort(np.argsort(series)) / max(1, series.size - 1)
         feats.append(zscore[:, None].astype(np.float32))
         feats.append(rank[:, None].astype(np.float32))
+    dur_val = float(duration) if duration and float(duration) > 0 else float(steps)
+    pos = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    edge_dist = np.minimum(pos, 1.0 - pos)
+    feats.append(pos[:, None])
+    feats.append(edge_dist[:, None])
+    for sval in (
+        np.log1p(dur_val),
+        float(np.mean(cosine1)),
+        float(np.std(cosine1)),
+        float(np.percentile(cosine1, 10)),
+        float(np.mean(distance_mean)),
+        float(np.percentile(distance_mean, 90)),
+        float(np.mean(cos_anchor)),
+        float(np.percentile(cos_anchor, 10)),
+    ):
+        feats.append(np.full((n, 1), sval, dtype=np.float32))
     if pca is not None:
         width = min(int(components), unit.shape[1])
         projected = (unit @ pca).astype(np.float32)[:, :width]
@@ -470,7 +506,12 @@ def _fit_clip_bundle(items, components=12, seeds=(42, 1, 2)):
     label_parts = []
     for item in items:
         feature_parts.append(
-            _clip_embedding_features(item["embeddings"], basis, chosen)
+            _clip_embedding_features(
+                item["embeddings"],
+                basis,
+                chosen,
+                duration=item.get("duration"),
+            )
         )
         label_parts.append(item["labels"])
     features = np.concatenate(feature_parts, axis=0).astype(np.float32)
@@ -481,10 +522,10 @@ def _fit_clip_bundle(items, components=12, seeds=(42, 1, 2)):
     for seed in seeds:
         model = lgb.LGBMClassifier(
             objective="binary",
-            n_estimators=180,
+            n_estimators=220,
             learning_rate=0.05,
             num_leaves=31,
-            min_child_samples=20,
+            min_child_samples=25,
             colsample_bytree=0.7,
             subsample=0.9,
             subsample_freq=1,
@@ -608,6 +649,7 @@ def _train_clip_model(train_dir):
                 item["embeddings"],
                 holdout_bundle["pca"],
                 holdout_bundle["components"],
+                duration=item.get("duration"),
             )
             curve = np.mean(
                 [
@@ -1259,6 +1301,35 @@ def predict_record(record, test_dir=None):
             handy.handy.get("simple_smooth_window", 3),
         )
     )
+    category_used = False
+    category_good = 0.0
+    category_models, category_meta = _load_category_model()
+    merge = (category_meta or {}).get("merge") or {}
+    if (
+        category_models
+        and frame_df is not None
+        and probability.size > 0
+        and bool(merge.get("enabled", False))
+    ):
+        try:
+            good_probability = _category_good_probability(
+                frame_df, effective_duration
+            )
+            if good_probability is not None:
+                probability = apply_category_scale(
+                    probability,
+                    good_probability,
+                    gamma=float(merge.get("gamma", CATEGORY_GAMMA)),
+                    floor=float(merge.get("floor", CATEGORY_FLOOR)),
+                )
+                category_used = True
+                category_good = float(good_probability)
+        except Exception as exc:
+            print(
+                "WARNING: category merge skipped for %s (%s)"
+                % (record.get("video_id"), exc),
+                file=sys.stderr,
+            )
     clip_used = False
     clip_alpha = 0.0
     clip_mean = 0.0
@@ -1276,7 +1347,10 @@ def predict_record(record, test_dir=None):
                 if clip_input.shape[0] == 1 and probability.size > 1:
                     clip_input = np.repeat(clip_input, probability.size, axis=0)
                 clip_features = _clip_embedding_features(
-                    clip_input, clip_model["pca"], clip_model["components"]
+                    clip_input,
+                    clip_model["pca"],
+                    clip_model["components"],
+                    duration=effective_duration,
                 )
                 clip_prob = np.mean(
                     [
@@ -1316,35 +1390,6 @@ def predict_record(record, test_dir=None):
         except Exception as exc:
             print(
                 "WARNING: CLIP blend skipped for %s (%s)"
-                % (record.get("video_id"), exc),
-                file=sys.stderr,
-            )
-    category_used = False
-    category_good = 0.0
-    category_models, category_meta = _load_category_model()
-    merge = (category_meta or {}).get("merge") or {}
-    if (
-        category_models
-        and frame_df is not None
-        and probability.size > 0
-        and bool(merge.get("enabled", False))
-    ):
-        try:
-            good_probability = _category_good_probability(
-                frame_df, effective_duration
-            )
-            if good_probability is not None:
-                probability = apply_category_scale(
-                    probability,
-                    good_probability,
-                    gamma=float(merge.get("gamma", CATEGORY_GAMMA)),
-                    floor=float(merge.get("floor", CATEGORY_FLOOR)),
-                )
-                category_used = True
-                category_good = float(good_probability)
-        except Exception as exc:
-            print(
-                "WARNING: category merge skipped for %s (%s)"
                 % (record.get("video_id"), exc),
                 file=sys.stderr,
             )

@@ -235,3 +235,34 @@ simulation (category floor 0.40, decoder 0.10/3/3):
 
 `predict.py` now blends the calibrated Handy curve and calibrated CLIP curve
 in logit space with a 5-frame CLIP moving average.
+
+### Bidirectional CLIP v2 features and pre-blend category gating
+
+Error analysis on the 5,968-video person-grouped OOF set showed two structural
+bottlenecks in the deployed pipeline:
+
+1. The photometric `category_model` soft gate was applied *after* blending with
+   the CLIP curve, suppressing semantic CLIP detections on visually static
+   slacking videos. Moving `apply_category_scale()` before the logit blend
+   (so photometric `p_good` scales only the photometric HandyMechanics curve,
+   with floor 0.30) improved both tune and untouched report splits.
+2. `_clip_embedding_features()` used backward-only lags and lacked workspace
+   start/end anchors, relative time, and video-level embedding trajectory
+   summaries. Adding forward lags `(1, 3, 10)` and `fwd - bwd` asymmetry,
+   start/end anchor cosine similarity (plus 11-frame mean), relative position,
+   and 8 video-level trajectory stats (with `n_estimators=220, min_child_samples=25`)
+   substantially improved standalone and blended 5-fold person-grouped OOF F1:
+
+| Configuration (5,968 videos, 5-fold person-grouped OOF) | All F1 | Tune F1 | Report F1 |
+|---|---:|---:|---:|
+| Standalone CLIP v1 (s5, th=0.18) | 0.4440 | 0.4498 | 0.3941 |
+| Standalone CLIP v2 (s5, th=0.20) | 0.4643 | 0.4716 | 0.3992 |
+| Standalone CLIP v2 (s9, th=0.18) | 0.4682 | 0.4743 | 0.4138 |
+| Deployed baseline (CLIP v1, cat after blend, a=0.40, floor=0.40) | 0.4801 | 0.4845 | 0.4397 |
+| CLIP v1 + cat before blend (a=0.50, floor=0.30) | 0.4837 | 0.4882 | 0.4413 |
+| CLIP v2 + cat before blend (a=0.50, floor=0.30, kept) | **0.4878** | **0.4920** | **0.4496** |
+
+Rejected variants on the same 5-fold split: full-dimensional Ridge probe on raw
+embeddings (standalone F1 0.1952, hurt blend), hysteresis/gap-bridging decoder
+variants (hurt report F1), and an additional video-level CLIP soft gate (hurt
+blended recall once video trajectory stats were included inside CLIP v2).
