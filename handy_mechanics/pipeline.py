@@ -3,6 +3,7 @@ import os
 
 import numpy as np
 
+from engine.native_models import sanitize_key, sigmoid
 from handy_mechanics.decoding import ProbabilityCalibrator, decode_threshold
 from handy_mechanics.deconstructor import (
     TrackSplitter,
@@ -56,17 +57,6 @@ FEATURE_NAMES = (
 )
 
 FOLD_COUNT = 5
-
-
-def _sigmoid(values):
-    values = np.asarray(values, dtype=np.float64)
-    return (1.0 / (1.0 + np.exp(-np.clip(values, -30.0, 30.0)))).astype(
-        np.float32
-    )
-
-
-def _sanitize(name):
-    return name.replace(".", "__").replace("/", "__")
 
 
 class FoldComponents:
@@ -246,9 +236,9 @@ class FoldComponents:
         online_input = np.concatenate(
             [canonical, engines, vision.reshape(-1, 1)], axis=1
         ).astype(np.float32)
-        online_probability = _sigmoid(
+        online_probability = sigmoid(
             online_input @ self.online_coef + self.online_intercept
-        )
+        ).astype(np.float32)
         refiner_input = np.concatenate(
             [
                 canonical,
@@ -476,7 +466,7 @@ def pack_fold_components(fold_index, components, arrays, meta_fold,
     refiner_state = state_fn(components.refiner)
     weight_keys = {}
     for name, value in refiner_state["weights"].items():
-        key = prefix + "refiner__" + _sanitize(name)
+        key = prefix + "refiner__" + sanitize_key("", name)
         arrays[key] = np.asarray(value, dtype=np.float32)
         weight_keys[name] = key
     meta_fold["refiner_weight_keys"] = weight_keys

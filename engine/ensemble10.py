@@ -8,22 +8,11 @@ from sklearn.ensemble import (
     HistGradientBoostingClassifier,
     RandomForestClassifier,
 )
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import QuantileTransformer, RobustScaler
 
-
-def _make_logistic_regression(alpha=1.0, **kwargs):
-
-    import inspect
-
-    params = inspect.signature(LogisticRegression.__init__).parameters
-    if "alpha" in params:
-        kwargs["alpha"] = float(alpha)
-    else:
-        kwargs["C"] = 1.0 / float(alpha)
-    return LogisticRegression(**kwargs)
+from engine.native_models import make_logistic_regression
 
 try:
     from xgboost import XGBClassifier
@@ -127,7 +116,7 @@ class CalibratedLogistic:
         best_c = self.c_values[0]
         best_loss = None
         for value in self.c_values:
-            candidate = _make_logistic_regression(
+            candidate = make_logistic_regression(
                 alpha=1.0 / value,
                 class_weight="balanced",
                 max_iter=1000,
@@ -145,7 +134,7 @@ class CalibratedLogistic:
                 best_loss = loss
                 best_c = value
         self.best_c = float(best_c)
-        self.model = _make_logistic_regression(
+        self.model = make_logistic_regression(
             alpha=1.0 / self.best_c,
             class_weight="balanced",
             max_iter=1000,
@@ -311,9 +300,6 @@ class EngineBank:
             columns.append(np.asarray(probability, dtype=np.float32))
         return np.stack(columns, axis=1).astype(np.float32)
 
-    def feature_importance_names(self):
-        return [name for name in self.names]
-
 
 def rolling_mean(values, window):
     series = pd.Series(np.asarray(values, dtype=np.float64))
@@ -419,7 +405,7 @@ class MetaBlender:
                 ("scale", scaled_input_pipeline()),
                 (
                     "logistic",
-                    _make_logistic_regression(
+                    make_logistic_regression(
                         alpha=1.4,
                         class_weight="balanced",
                         max_iter=1000,

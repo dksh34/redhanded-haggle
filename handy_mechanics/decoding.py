@@ -1,27 +1,12 @@
 import numpy as np
 from numba import njit
 
+from engine.native_models import make_logistic_regression, sigmoid
+
 
 def _logit(values):
     values = np.clip(np.asarray(values, dtype=np.float64), 1e-5, 1.0 - 1e-5)
     return np.log(values / (1.0 - values))
-
-
-def _sigmoid(values):
-    return 1.0 / (1.0 + np.exp(-np.clip(values, -30.0, 30.0)))
-
-
-def make_logistic_regression(alpha=1.0, **kwargs):
-
-    import inspect
-    from sklearn.linear_model import LogisticRegression
-
-    params = inspect.signature(LogisticRegression.__init__).parameters
-    if "alpha" in params:
-        kwargs["alpha"] = float(alpha)
-    else:
-        kwargs["C"] = 1.0 / float(alpha)
-    return LogisticRegression(**kwargs)
 
 
 class ProbabilityCalibrator:
@@ -58,7 +43,7 @@ class ProbabilityCalibrator:
         platt.fit(x_train, y_train)
         slope = float(platt.coef_[0, 0])
         intercept = float(platt.intercept_[0])
-        platt_prob = _sigmoid(slope * x_valid + intercept)
+        platt_prob = sigmoid(slope * x_valid + intercept)
         try:
             platt_loss = float(log_loss(y_valid, platt_prob, labels=[0, 1]))
         except ValueError:
@@ -91,7 +76,7 @@ class ProbabilityCalibrator:
                 self.y_thresholds.astype(np.float64),
             )
             return np.clip(result, 0.0, 1.0).reshape(probabilities.shape).astype(np.float32)
-        values = _sigmoid(self.slope * _logit(probabilities) + self.intercept)
+        values = sigmoid(self.slope * _logit(probabilities) + self.intercept)
         return values.astype(np.float32)
 
     def state_dict(self):
